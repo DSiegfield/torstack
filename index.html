@@ -100,6 +100,13 @@
   .info-box .poster img { width: 140px; }
   .info-box .about p { -webkit-line-clamp: unset; font-size: 14px; }
   td.actions { white-space: nowrap; }
+  .recent { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 8px 0 0; }
+  .recent .label { color: var(--muted); font-size: 13px; }
+  .recent .chip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .recent .chip small { color: var(--muted); margin-left: 4px; }
+  .recent .chip:hover small { color: inherit; }
+  button.link { background: none; border: 0; color: var(--muted); padding: 2px 4px; font-size: 12px; text-decoration: underline; }
+  kbd { font: 11px ui-monospace, monospace; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel-2); }
 </style>
 </head>
 <body>
@@ -108,15 +115,15 @@
     <h1>Torstack</h1>
     <div class="pills" id="pills"></div>
     <nav class="tabs" aria-label="Vistas">
-      <button type="button" data-view="downloads" aria-current="page">Pesquisa e downloads</button>
-      <button type="button" data-view="library">Biblioteca</button>
+      <button type="button" data-view="downloads" aria-current="page" title="Tecla 1" aria-keyshortcuts="1">Pesquisa e downloads</button>
+      <button type="button" data-view="library" title="Tecla 2" aria-keyshortcuts="2">Biblioteca</button>
     </nav>
   </header>
 
   <section id="view-downloads">
 
   <form class="search" id="search-form">
-    <input type="search" id="q" placeholder="Pesquisar torrents…" autofocus autocomplete="off">
+    <input type="search" id="q" placeholder="Pesquisar torrents… (/)" autofocus autocomplete="off" aria-keyshortcuts="/">
     <select id="cat" aria-label="Categoria">
       <option value="ALL">Tudo</option>
       <option value="MOVIES">Filmes</option>
@@ -128,6 +135,7 @@
     </select>
     <button class="primary" type="submit">Pesquisar</button>
   </form>
+  <div class="recent" id="recent" hidden></div>
   <p class="note" id="search-note"></p>
   <div class="filters" id="filters" hidden>
     <select id="f-res" aria-label="Resolução">
@@ -160,7 +168,7 @@
 
   <section id="view-library" hidden>
     <div class="lib-tools">
-      <input type="search" id="lib-filter" placeholder="Filtrar a biblioteca…" autocomplete="off" aria-label="Filtrar a biblioteca">
+      <input type="search" id="lib-filter" placeholder="Filtrar a biblioteca… (/)" autocomplete="off" aria-label="Filtrar a biblioteca" aria-keyshortcuts="/">
       <button type="button" id="lib-refresh">Atualizar</button>
     </div>
     <p class="note" id="lib-note"></p>
@@ -231,6 +239,33 @@ let results = [];
 let sortKey = "seeders", sortDir = -1;
 const FILTER_TAGS = ["x265", "AV1", "HDR", "DV", "REMUX"];
 const filters = {resolution: "", tags: new Set(), hideCam: true, showDead: false};
+
+// ---------- preferências deste browser (pesquisas recentes, categoria, filtros) ----------
+// O localStorage pode falhar (janela privada, dados bloqueados): a página funciona igual, só não se lembra.
+const PREFS_KEY = "torstack.prefs";
+const RECENT_MAX = 10;
+const prefs = {recent: [], cat: "ALL"};
+function loadPrefs() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "null"); } catch { return; }
+  if (!saved || typeof saved !== "object") return;
+  if (Array.isArray(saved.recent)) {
+    prefs.recent = saved.recent.filter((r) => r && typeof r.q === "string" && typeof r.cat === "string").slice(0, RECENT_MAX);
+  }
+  if (typeof saved.cat === "string") prefs.cat = saved.cat;
+  const f = saved.filters;
+  if (f && typeof f === "object") {
+    if (typeof f.resolution === "string") filters.resolution = f.resolution;
+    if (Array.isArray(f.tags)) filters.tags = new Set(f.tags.filter((t) => FILTER_TAGS.includes(t)));
+    if (typeof f.hideCam === "boolean") filters.hideCam = f.hideCam;
+    if (typeof f.showDead === "boolean") filters.showDead = f.showDead;
+  }
+}
+function savePrefs() {
+  const data = {recent: prefs.recent, cat: prefs.cat, filters: {...filters, tags: [...filters.tags]}};
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(data)); } catch { /* fica só nesta sessão */ }
+}
+loadPrefs();
 
 function size(bytes) {
   if (!bytes) return "—";
@@ -330,25 +365,56 @@ function renderResults() {
 let searchRun = 0;
 let searchStatus = () => {};
 
-$("f-tags").innerHTML = FILTER_TAGS.map((t) => `<button type="button" class="chip small" data-tag="${t}" aria-pressed="false">${t}</button>`).join(" ");
+$("f-tags").innerHTML = FILTER_TAGS.map((t) => `<button type="button" class="chip small" data-tag="${t}" aria-pressed="${filters.tags.has(t)}">${t}</button>`).join(" ");
 $("f-tags").addEventListener("click", (event) => {
   const chip = event.target.closest("button[data-tag]");
   if (!chip) return;
   const on = !filters.tags.has(chip.dataset.tag);
   on ? filters.tags.add(chip.dataset.tag) : filters.tags.delete(chip.dataset.tag);
   chip.setAttribute("aria-pressed", String(on));
-  searchStatus();
+  savePrefs(); searchStatus();
 });
-$("f-res").addEventListener("change", () => { filters.resolution = $("f-res").value; searchStatus(); });
+$("f-res").value = filters.resolution;
+if ($("f-res").value !== filters.resolution) filters.resolution = "";
+$("f-res").addEventListener("change", () => { filters.resolution = $("f-res").value; savePrefs(); searchStatus(); });
 $("f-cam").checked = filters.hideCam;
-$("f-cam").addEventListener("change", () => { filters.hideCam = $("f-cam").checked; searchStatus(); });
-$("f-dead").addEventListener("change", () => { filters.showDead = $("f-dead").checked; searchStatus(); });
+$("f-cam").addEventListener("change", () => { filters.hideCam = $("f-cam").checked; savePrefs(); searchStatus(); });
+$("f-dead").checked = filters.showDead;
+$("f-dead").addEventListener("change", () => { filters.showDead = $("f-dead").checked; savePrefs(); searchStatus(); });
+
+$("cat").value = prefs.cat;
+if (!$("cat").value) $("cat").value = "ALL";
+$("cat").addEventListener("change", () => { prefs.cat = $("cat").value; savePrefs(); });
+
+function catName(cat) {
+  return [...$("cat").options].find((o) => o.value === cat)?.textContent || cat;
+}
+function renderRecent() {
+  $("recent").hidden = prefs.recent.length === 0;
+  $("recent").innerHTML = `<span class="label">Recentes:</span>`
+    + prefs.recent.map((r, i) => `<button type="button" class="chip small" data-recent="${i}" title="${esc(r.q)} · ${esc(catName(r.cat))}">${esc(r.q)}${r.cat !== "ALL" ? `<small>${esc(catName(r.cat))}</small>` : ""}</button>`).join("")
+    + `<button type="button" class="link" data-recent="clear">limpar</button>`;
+}
+function remember(q, cat) {
+  prefs.recent = [{q, cat}, ...prefs.recent.filter((r) => r.q.toLocaleLowerCase("pt") !== q.toLocaleLowerCase("pt") || r.cat !== cat)].slice(0, RECENT_MAX);
+  savePrefs(); renderRecent();
+}
+$("recent").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-recent]");
+  if (!button) return;
+  if (button.dataset.recent === "clear") { prefs.recent = []; savePrefs(); renderRecent(); $("q").focus(); return; }
+  const r = prefs.recent[Number(button.dataset.recent)];
+  $("q").value = r.q; $("cat").value = r.cat;
+  $("search-form").requestSubmit();
+});
+renderRecent();
 
 // Um pedido por indexer, em paralelo: os rápidos aparecem logo, os que passam pela Cloudflare chegam depois.
 $("search-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const q = $("q").value.trim();
   if (!q) return;
+  remember(q, $("cat").value);
   const run = ++searchRun;
   const note = $("search-note");
   note.className = "note"; note.textContent = "A pesquisar…";
@@ -892,6 +958,24 @@ document.querySelector("nav.tabs").addEventListener("click", (event) => {
   showView(button.dataset.view);
 });
 showView(location.hash === "#biblioteca" ? "library" : "downloads");
+
+// Atalhos: / pesquisa (na vista aberta), 1 e 2 mudam de vista, Esc dentro da pesquisa limpa-a e sai.
+function typing(target) {
+  return target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName));
+}
+document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey || document.querySelector("dialog[open]")) return;
+  const field = $("view-library").hidden ? $("q") : $("lib-filter");
+  if (event.key === "Escape" && event.target === field) {
+    if (field === $("lib-filter") && field.value) { field.value = ""; renderLibrary(); }
+    field.blur(); return;
+  }
+  if (typing(event.target)) return;
+  if (event.key === "/") { event.preventDefault(); field.focus(); field.select(); }
+  else if (event.key === "1" || event.key === "2") {
+    document.querySelector(`nav.tabs button[data-view=${event.key === "1" ? "downloads" : "library"}]`).click();
+  }
+});
 
 refreshStatus();
 refreshTorrents();
