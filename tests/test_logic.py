@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 import torstack_app as app
 from torstack_app import (
@@ -17,6 +18,7 @@ from torstack_app import (
     LibraryConfig,
     MediaKind,
     NotPlaced,
+    ReleaseScope,
     ReleaseTag,
     Resolution,
     SearchResult,
@@ -55,6 +57,93 @@ def _zip(files: dict[str, bytes]) -> bytes:
         for name, body in files.items():
             bundle.writestr(name, body)
     return buffer.getvalue()
+
+
+def _hit(title: str, seeders: int, infohash: str) -> SearchResult:
+    return SearchResult(
+        title=title,
+        tracker="tpb",
+        category="TV",
+        size=GB,
+        seeders=seeders,
+        peers=0,
+        published="",
+        link=f"magnet:?xt=urn:btih:{infohash}",
+        details="",
+        infohash=infohash,
+        resolution=Resolution.UNKNOWN,
+        tags=(),
+    )
+
+
+class SeasonSearch(unittest.TestCase):
+    def test_release_scope(self) -> None:
+        cases = [
+            ("Severance.S02E05.1080p.WEB.h264", ReleaseScope.EPISODE, 5, 5),
+            ("Severance S02E01-E03 720p", ReleaseScope.EPISODE, 1, 3),
+            ("Severance S02E01-03 720p", ReleaseScope.EPISODE, 1, 3),
+            ("Severance S02E05 - 720p", ReleaseScope.EPISODE, 5, 5),
+            ("Severance.S02.COMPLETE.1080p", ReleaseScope.SEASON, 0, 0),
+            ("Severance Season 2 Complete 2160p", ReleaseScope.SEASON, 0, 0),
+            ("Severance S01-S02 1080p", ReleaseScope.SEASONS, 0, 0),
+            ("Severance Seasons 1-3 WEB", ReleaseScope.SEASONS, 0, 0),
+            ("Severance The Complete Series 1080p", ReleaseScope.SEASONS, 0, 0),
+        ]
+        for title, scope, first, last in cases:
+            with self.subTest(title=title):
+                self.assertEqual(
+                    app.series_release(title, "Severance", 2), app.SeriesRelease(scope, first, last)
+                )
+
+    def test_other_seasons_and_shows_are_out(self) -> None:
+        for title in [
+            "Severance.S01E05.1080p",
+            "Severance.S01.1080p",
+            "Severance S03-S04 1080p",
+            "Seven Seas S02E05 1080p",
+            "Severance Behind the Scenes S02E05",
+        ]:
+            with self.subTest(title=title):
+                self.assertIsNone(app.series_release(title, "Severance", 2))
+
+    def test_same_show(self) -> None:
+        self.assertTrue(app.same_show("The Office", "The Office US"))
+        self.assertTrue(app.same_show("Grey's Anatomy", "Greys Anatomy"))
+        self.assertFalse(app.same_show("The Office", "The Office Party"))
+        self.assertFalse(app.same_show("", "US"))
+
+    def test_queries(self) -> None:
+        self.assertEqual(
+            app.series_queries("Grey's Anatomy", 2, None), ["Greys Anatomy S02", "Greys Anatomy"]
+        )
+        self.assertEqual(
+            app.series_queries("Agents of S.H.I.E.L.D.", 1, 5),
+            ["Agents of SHIELD S01E05", "Agents of SHIELD S01"],
+        )
+
+    def test_search_keeps_the_season_and_dedupes(self) -> None:
+        replies = {
+            "Severance S02E05": app.SearchReply(
+                [_hit("Severance.S02E05.1080p", 50, "a"), _hit("Severance.S02E06.1080p", 90, "b")],
+                [app.IndexerFailure("eztv", "timeout")],
+            ),
+            "Severance S02": app.SearchReply(
+                [
+                    _hit("Severance.S02E05.1080p", 70, "a"),
+                    _hit("Severance.S02.1080p", 30, "c"),
+                    _hit("Severance.S01.1080p", 99, "d"),
+                ],
+                [app.IndexerFailure("eztv", "timeout")],
+            ),
+        }
+        config = app.Config(qbit=app.QbitConfig(), subtitles=app.SubtitlesConfig(), library=LibraryConfig())
+        with mock.patch.object(app, "search", side_effect=lambda _c, query, _cat, _i: replies[query]):
+            reply = app.search_series(config, "Severance", 2, 5, "all")
+        self.assertEqual(
+            [(hit.result.infohash, hit.result.seeders) for hit in reply.hits], [("a", 70), ("c", 30)]
+        )
+        self.assertEqual([hit.scope for hit in reply.hits], [ReleaseScope.EPISODE, ReleaseScope.SEASON])
+        self.assertEqual([failure.name for failure in reply.failures], ["eztv"])
 
 
 class ReleaseNames(unittest.TestCase):
@@ -584,6 +673,131 @@ class TmdbLookup(unittest.TestCase):
         self.assertIsNone(self.tmdb(fake, key="").lookup(MediaKind.MOVIE, "Dune", None))
         self.assertEqual(fake.urls, [])
         self.assertEqual(list(self.cache.iterdir()), [])
+
+
+SEVERANCE = {
+    "id": 95396,
+    "name": "Ruptura",
+    "first_air_date": "2022-02-17",
+    "seasons": [
+        {"season_number": 0, "name": "Especiais", "episode_count": 3, "air_date": ""},
+        {"season_number": 2, "name": "Temporada 2", "episode_count": 10, "air_date": "2025-01-17"},
+        {"season_number": 1, "name": "Temporada 1", "episode_count": 9, "air_date": "2022-02-17"},
+    ],
+}
+
+
+class FakeLists:
+    """O TMDB das listas: títulos em pt-PT ou em inglês conforme a língua pedida."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    def __call__(self, url: str) -> bytes:
+        self.urls.append(url)
+        english = "language=en-US" in url
+        if "/season/2" in url:
+            episodes = [
+                {"episode_number": 2, "name": "Dois", "air_date": "2025-01-24", "runtime": 50},
+                {"episode_number": 1, "name": "Um", "air_date": "2025-01-17", "runtime": 55},
+                {"episode_number": 0, "name": "lixo"},
+            ]
+            return json.dumps({"episodes": episodes}).encode()
+        if "/tv/95396" in url and "/recommendations" not in url:
+            return json.dumps({**SEVERANCE, "name": "Severance" if english else "Ruptura"}).encode()
+        results = [
+            {"id": 95396, "name": "Severance" if english else "Ruptura", "first_air_date": "2022-02-17"},
+            {"id": 1, "name": "Only Here"},
+            {"id": 2, "name": "Godzilla Minus Zero" if english else "ゴジラ-0.0"},
+            {"name": "sem id"},
+        ]
+        return json.dumps({"results": results}).encode()
+
+
+class TmdbLists(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.now = 1_000_000.0
+        self.fake = FakeLists()
+        self.tmdb = app.Tmdb(app.TmdbConfig(api_key="abc"), self.root / "cache", self.fake, lambda: self.now)
+
+    def tearDown(self) -> None:
+        self.dir.cleanup()
+
+    def test_chart_routes(self) -> None:
+        self.assertEqual(app.Chart.TRENDING.route(MediaKind.SERIES), "trending/tv/week")
+        self.assertEqual(app.Chart.CURRENT.route(MediaKind.MOVIE), "movie/now_playing")
+        self.assertEqual(app.Chart.CURRENT.route(MediaKind.SERIES), "tv/on_the_air")
+        self.assertEqual(app.Chart.TOP_RATED.route(MediaKind.MOVIE), "movie/top_rated")
+
+    def test_discover_fills_english_and_caches(self) -> None:
+        items = self.tmdb.discover(app.Chart.POPULAR, MediaKind.SERIES, 99)
+        self.assertEqual(
+            [(i.title, i.english) for i in items],
+            [
+                ("Ruptura", "Severance"),
+                ("Only Here", "Only Here"),
+                ("Godzilla Minus Zero", "Godzilla Minus Zero"),
+            ],
+        )
+        self.assertTrue(all("page=50" in url for url in self.fake.urls))
+        asked = len(self.fake.urls)
+        self.tmdb.discover(app.Chart.POPULAR, MediaKind.SERIES, 50)
+        self.assertEqual(len(self.fake.urls), asked)  # da cache
+        self.now += app.TMDB_LIST_FRESH + 1
+        self.tmdb.discover(app.Chart.POPULAR, MediaKind.SERIES, 50)
+        self.assertGreater(len(self.fake.urls), asked)
+
+    def test_find_and_similar(self) -> None:
+        self.assertEqual(self.tmdb.find(MediaKind.SERIES, "  "), [])
+        self.assertEqual(self.fake.urls, [])
+        self.assertEqual(len(self.tmdb.find(MediaKind.SERIES, "ruptura")), 3)
+        self.assertIn("/search/tv?", self.fake.urls[0])
+        self.tmdb.similar(MediaKind.MOVIE, 7)
+        self.assertIn("/movie/7/recommendations?", self.fake.urls[-1])
+
+    def test_series_and_season(self) -> None:
+        series = self.tmdb.series(95396)
+        self.assertEqual((series.info.title, series.info.english), ("Ruptura", "Severance"))
+        self.assertEqual([season.number for season in series.seasons], [1, 2])  # sem os especiais
+        episodes = self.tmdb.season(95396, 2)
+        self.assertEqual([(e.number, e.name, e.runtime) for e in episodes], [(1, "Um", 55), (2, "Dois", 50)])
+
+    def test_without_key_lists_nothing(self) -> None:
+        tmdb = app.Tmdb(app.TmdbConfig(), self.root / "cache", self.fake, lambda: self.now)
+        self.assertEqual(tmdb.discover(app.Chart.TRENDING, MediaKind.MOVIE, 1), [])
+        self.assertEqual(self.fake.urls, [])
+
+    def test_owned_and_have(self) -> None:
+        movies, series = self.root / "Filmes", self.root / "Séries"
+        for path in [
+            movies / "Only Here (2020)" / "Only Here (2020).mkv",
+            series / "Severance" / "Temporada 2" / "Severance - S02E01.mkv",
+            series / "Severance" / "Temporada 2" / "Severance - S02E03.mkv",
+            series / "Severance US" / "Temporada 1" / "Severance US - S01E09.mkv",
+            series / "Other" / "Temporada 1" / "Other - S01E01.mkv",
+        ]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
+        config = app.Config(
+            qbit=app.QbitConfig(),
+            subtitles=app.SubtitlesConfig(),
+            library=LibraryConfig(movies=movies, series=series),
+        )
+        instance = app.App(config)
+        instance.tmdb = self.tmdb
+        items = self.tmdb.discover(app.Chart.POPULAR, MediaKind.SERIES, 1)
+        # a série conta pelo título em inglês; "Only Here" é filme, não série
+        self.assertEqual(
+            [pick.owned for pick in instance.picks(MediaKind.SERIES, items)], [True, False, False]
+        )
+        self.assertEqual(
+            [pick.owned for pick in instance.picks(MediaKind.MOVIE, items)], [False, True, False]
+        )
+        view = instance.series_view(95396)
+        have = sorted((h.season, h.episodes) for h in view.have)
+        self.assertEqual(have, [(1, [9]), (2, [1, 3])])
 
 
 def _os_item(file_id: int, title: str, *, parent: str = "", hash_match: bool = False) -> dict[str, object]:

@@ -23,9 +23,11 @@ languages = ["pt-pt", "pt-br", "en"]
 api_key = ""
 
 [tmdb]
-# Capas, sinopses, notas e duração na biblioteca e nos resultados. Grátis:
-# themoviedb.org > conta > Definições > API. Serve a "API Key" (v3) ou o
-# "API Read Access Token" (v4, começa por eyJ). Sem chave, a app fica igual.
+# Capas, sinopses, notas e duração na biblioteca e nos resultados, a vista
+# Descobrir (em alta, populares, parecidos) e as temporadas/episódios na vista
+# Séries. Grátis: themoviedb.org > conta > Definições > API. Serve a "API Key"
+# (v3) ou o "API Read Access Token" (v4, começa por eyJ). Sem chave, Descobrir
+# fica vazio e Séries pede o nome e o número da temporada à mão.
 api_key = ""
 # língua das sinopses (quando falta, usa a inglesa)
 language = "pt-PT"

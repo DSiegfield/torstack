@@ -497,6 +497,119 @@ def search(config: Config, query: str, category: Category, indexer: str) -> Sear
     return SearchReply(results=results, failures=failures)
 
 
+# ---------- pesquisa por temporada ----------
+
+
+class ReleaseScope(enum.Enum):
+    """O que um torrent traz da temporada procurada."""
+
+    EPISODE = "episode"  # um episódio (ou uns poucos seguidos)
+    SEASON = "season"  # a temporada inteira
+    SEASONS = "seasons"  # várias temporadas ou a série toda, incluindo esta
+
+
+# "S01-S03", "S01-03", "Seasons 1-3", "Temporadas 1 a 3"
+_SEASON_SPAN = _token(
+    r"s(\d{1,2})[ ._]?-[ ._]?s?(\d{1,2})"
+    r"|(?:seasons?|temporadas?)[ ._-]?(\d{1,2})[ ._]?(?:-|to|a|&)[ ._]?(\d{1,2})"
+)
+# "S02E01-E03", "S02E01-03" (não "S02E05 - 720p")
+_EPISODE_SPAN = re.compile(r"[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})-[Ee]?(\d{1,3})(?![\dpPiI])")
+_COMPLETE_SERIES = _token(r"(?:the[ ._-])?complete[ ._-]series|all[ ._-]seasons|s[ée]rie[ ._-]completa")
+# "The Office US" é "The Office"
+_COUNTRY = frozenset({"us", "uk", "au", "nz", "ca"})
+SEASON_SPAN_MAX = 40
+
+
+@dataclass(frozen=True)
+class SeriesRelease:
+    scope: ReleaseScope
+    first_episode: int  # 0 nos packs
+    last_episode: int
+
+
+@dataclass(frozen=True)
+class SeriesHit:
+    result: SearchResult
+    scope: ReleaseScope
+    first_episode: int
+    last_episode: int
+
+
+@dataclass(frozen=True)
+class SeriesReply:
+    hits: list[SeriesHit]
+    failures: list[IndexerFailure]
+
+
+def same_show(series: str, title: str) -> bool:
+    if same_work(series, title):
+        return True
+    wanted, found = title_key(series), title_key(title)
+    return bool(wanted) and found.startswith(wanted + " ") and found[len(wanted) + 1 :] in _COUNTRY
+
+
+def series_release(title: str, series: str, season: int) -> SeriesRelease | None:
+    """O que o release `title` traz da temporada `season` de `series`; None se for de outra coisa."""
+    span = _SEASON_SPAN.search(title)
+    complete = _COMPLETE_SERIES.search(title)
+    full = guess_video(title)
+    cut = min((match.start() for match in (span, complete) if match), default=len(title))
+    name = guess_video(title[:cut]).title if cut < len(title) else full.title
+    if not same_show(series, name):
+        return None
+    if span:
+        first, last = sorted((int(span.group(1) or span.group(3)), int(span.group(2) or span.group(4))))
+        return SeriesRelease(ReleaseScope.SEASONS, 0, 0) if first <= season <= last else None
+    if complete and full.season is None:
+        return SeriesRelease(ReleaseScope.SEASONS, 0, 0)
+    if full.season != season:
+        return None
+    if full.episode is None:
+        return SeriesRelease(ReleaseScope.SEASON, 0, 0)
+    last = full.episode
+    if (match := _EPISODE_SPAN.search(title)) and int(match.group(1)) == season:
+        end = int(match.group(3))
+        if full.episode < end <= full.episode + SEASON_SPAN_MAX:
+            last = end
+    return SeriesRelease(ReleaseScope.EPISODE, full.episode, last)
+
+
+def series_queries(series: str, season: int, episode: int | None) -> list[str]:
+    """As pesquisas a fazer: alguns indexers (TPB) só dão packs com "S02", por isso vai também o nome."""
+    # "Grey's" → "Greys", "S.H.I.E.L.D." → "SHIELD"
+    name = re.sub(r"(?<=\b[^\W\d_])\.(?=[^\W\d_]\b)", "", re.sub(r"['\u2019]", "", series))
+    name = re.sub(r"[^\w\s&-]+", " ", name)
+    name = " ".join(name.split())
+    if episode is not None:
+        return [f"{name} S{season:02d}E{episode:02d}", f"{name} S{season:02d}"]
+    return [f"{name} S{season:02d}", name]
+
+
+def search_series(config: Config, series: str, season: int, episode: int | None, indexer: str) -> SeriesReply:
+    """As pesquisas de uma temporada (ou episódio) num indexer, só com o que é dessa temporada."""
+    queries = series_queries(series, season, episode)
+    with ThreadPoolExecutor(max_workers=len(queries)) as pool:
+        replies = list(pool.map(lambda query: search(config, query, Category.TV, indexer), queries))
+    hits: dict[str, SeriesHit] = {}
+    for result in (result for reply in replies for result in reply.results):
+        release = series_release(result.title, series, season)
+        if release is None:
+            continue
+        if (
+            episode is not None
+            and release.scope is ReleaseScope.EPISODE
+            and not release.first_episode <= episode <= release.last_episode
+        ):
+            continue
+        key = result.infohash or result.link
+        if key not in hits or result.seeders > hits[key].result.seeders:
+            hits[key] = SeriesHit(result, release.scope, release.first_episode, release.last_episode)
+    failures = {failure.name: failure for reply in replies for failure in reply.failures}
+    ranked = sorted(hits.values(), key=lambda hit: hit.result.seeders, reverse=True)
+    return SeriesReply(hits=ranked, failures=list(failures.values()))
+
+
 # ---------- qBittorrent ----------
 
 
@@ -797,7 +910,7 @@ class Subtitle:
 def title_key(title: str) -> str:
     """Um título comparável: sem acentos, pontuação, maiúsculas nem "The" no início."""
     plain = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode().lower()
-    words = re.sub(r"[^a-z0-9]+", " ", plain.replace("&", " and ")).split()
+    words = re.sub(r"[^a-z0-9]+", " ", plain.replace("'", "").replace("&", " and ")).split()
     if words and words[0] in ("the", "a", "an"):
         words = words[1:]
     return " ".join(words)
@@ -1483,6 +1596,9 @@ TMDB_FRESH = 30 * 24 * 3600
 # "não encontrei" também fica guardado, mas menos tempo (pode aparecer depois)
 TMDB_MISS = 7 * 24 * 3600
 TMDB_POSTER_MAX = 2 * 1024 * 1024
+# listas (em alta, populares...) e temporadas em curso mudam depressa
+TMDB_LIST_FRESH = 12 * 3600
+TMDB_SEASON_FRESH = 24 * 3600
 _POSTER_PATH = re.compile(r"/[A-Za-z0-9_-]+\.(?:jpg|png)")
 
 
@@ -1495,6 +1611,25 @@ class TmdbPath(enum.Enum):
     @classmethod
     def of(cls, kind: MediaKind) -> TmdbPath:
         return cls.MOVIE if kind is MediaKind.MOVIE else cls.SERIES
+
+
+class Chart(enum.Enum):
+    """As listas da vista Descobrir."""
+
+    TRENDING = "trending"
+    POPULAR = "popular"
+    TOP_RATED = "top_rated"
+    CURRENT = "current"  # filmes nos cinemas, séries com episódios a sair
+
+    def route(self, kind: MediaKind) -> str:
+        path = TmdbPath.of(kind).value
+        match self:
+            case Chart.TRENDING:
+                return f"trending/{path}/week"
+            case Chart.CURRENT:
+                return "movie/now_playing" if kind is MediaKind.MOVIE else "tv/on_the_air"
+            case _:
+                return f"{path}/{self.value}"
 
 
 @dataclass(frozen=True)
@@ -1510,6 +1645,7 @@ class MediaInfo:
     genres: list[str]
     poster: str  # caminho do poster no TMDB ("/abc.jpg") ou ""
     url: str
+    english: str = ""  # o título em inglês, que é o dos torrents ("" = não se pediu)
 
     @classmethod
     def from_tmdb(cls, kind: MediaKind, details: dict[str, Any], overview: str = "") -> MediaInfo:
@@ -1569,6 +1705,7 @@ class MediaInfo:
             genres=[_str(genre) for genre in (genres if isinstance(genres, list) else []) if _str(genre)],
             poster=poster if _POSTER_PATH.fullmatch(poster) else "",
             url=_str(data.get("url")),
+            english=_str(data.get("english")),
         )
 
     def to_json(self) -> dict[str, object]:
@@ -1576,10 +1713,62 @@ class MediaInfo:
 
 
 @dataclass(frozen=True)
+class TmdbSeason:
+    number: int
+    name: str
+    episodes: int
+    air_date: str  # "AAAA-MM-DD" ou "" (ainda sem data)
+
+
+@dataclass(frozen=True)
+class TmdbEpisode:
+    number: int
+    name: str
+    air_date: str
+    runtime: int
+
+
+@dataclass(frozen=True)
+class SeriesInfo:
+    info: MediaInfo
+    seasons: list[TmdbSeason]
+
+
+@dataclass(frozen=True)
+class SeasonHave:
+    """Os episódios de uma temporada que já estão na biblioteca."""
+
+    season: int
+    episodes: list[int]
+
+
+@dataclass(frozen=True)
+class SeriesView:
+    info: MediaInfo
+    seasons: list[TmdbSeason]
+    have: list[SeasonHave]
+
+
+@dataclass(frozen=True)
+class Pick:
+    """Um filme/série das listas do TMDB, e se já está na biblioteca."""
+
+    info: MediaInfo
+    owned: bool
+
+
+@dataclass(frozen=True)
 class CachedInfo:
     """Uma entrada da cache: a info, ou None quando o TMDB não encontrou nada."""
 
     info: MediaInfo | None
+
+
+def _with_english(info: MediaInfo, english: str) -> MediaInfo:
+    """Junta o título em inglês; sem tradução, o TMDB dá o original ("ゴジラ-0.0") e fica o inglês."""
+    if not re.search(r"[A-Za-zÀ-ÿ]", info.title) and english:
+        return replace(info, title=english, english=english)
+    return replace(info, english=english)
 
 
 class Tmdb:
@@ -1677,15 +1866,103 @@ class Tmdb:
             if not _str(details.get("overview")).strip() and self._config.language != "en-US":
                 fallback = _str(self._api(route, {"language": "en-US"}).get("overview"))
             info = MediaInfo.from_tmdb(kind, details, fallback)
-            if info.poster and not self.poster_file(kind, info.tmdb_id).exists():
-                image = self._fetch_url(TMDB_IMAGES + info.poster)
-                if len(image) > TMDB_POSTER_MAX or not image.startswith((b"\xff\xd8", b"\x89PNG")):
-                    info = replace(info, poster="")
-                else:
-                    self._write(self.poster_file(kind, info.tmdb_id).name, image)
+            if info.poster and not self.save_poster(kind, info.tmdb_id, info.poster):
+                info = replace(info, poster="")
         entry = {"at": self._clock(), "info": info.to_json() if info else None}
         self._write(f"{key}.json", json.dumps(entry, ensure_ascii=False).encode())
         return info
+
+    def save_poster(self, kind: MediaKind, tmdb_id: int, poster: str) -> bool:
+        """Descarrega o poster para a cache (se ainda lá não está); False se não for uma imagem."""
+        if self.poster_file(kind, tmdb_id).exists():
+            return True
+        if not self.configured or not _POSTER_PATH.fullmatch(poster):
+            return False
+        image = self._fetch_url(TMDB_IMAGES + poster)
+        if len(image) > TMDB_POSTER_MAX or not image.startswith((b"\xff\xd8", b"\x89PNG")):
+            return False
+        self._write(self.poster_file(kind, tmdb_id).name, image)
+        return True
+
+    def _cached_api(self, route: str, params: dict[str, str], max_age: float) -> dict[str, Any]:
+        """Uma resposta do TMDB guardada `max_age` segundos (listas e temporadas mudam pouco)."""
+        name = "api-" + hashlib.sha1(f"{route}?{sorted(params.items())}".encode()).hexdigest() + ".json"
+        with contextlib.suppress(OSError, ValueError, AppError):
+            entry = _json_object((self._cache / name).read_bytes())
+            data = entry.get("data")
+            if isinstance(data, dict) and 0 <= self._clock() - _float(entry.get("at")) <= max_age:
+                return data
+        data = self._api(route, params)
+        self._write(name, json.dumps({"at": self._clock(), "data": data}, ensure_ascii=False).encode())
+        return data
+
+    def _items(self, kind: MediaKind, route: str, params: dict[str, str]) -> list[MediaInfo]:
+        """Uma lista do TMDB (descobrir, parecidos, pesquisa), cada um com o título em inglês ao lado."""
+        if not self.configured:
+            return []
+        found: list[MediaInfo] = []
+        for language in (self._config.language, "en-US"):
+            data = self._cached_api(route, {**params, "language": language}, TMDB_LIST_FRESH)
+            raw = data.get("results")
+            items = [
+                MediaInfo.from_tmdb(kind, item)
+                for item in (raw if isinstance(raw, list) else [])
+                if isinstance(item, dict) and _int(item.get("id")) > 0
+            ]
+            if not found:
+                found = items
+            else:
+                english = {item.tmdb_id: item.title for item in items}
+                found = [_with_english(item, english.get(item.tmdb_id, item.title)) for item in found]
+        return found
+
+    def discover(self, chart: Chart, kind: MediaKind, page: int) -> list[MediaInfo]:
+        return self._items(kind, chart.route(kind), {"page": str(max(1, min(page, 50)))})
+
+    def similar(self, kind: MediaKind, tmdb_id: int) -> list[MediaInfo]:
+        return self._items(kind, f"{TmdbPath.of(kind).value}/{tmdb_id}/recommendations", {})
+
+    def find(self, kind: MediaKind, query: str) -> list[MediaInfo]:
+        if not query.strip():
+            return []
+        route = f"search/{TmdbPath.of(kind).value}"
+        return self._items(kind, route, {"query": query.strip(), "include_adult": "false"})
+
+    def series(self, tmdb_id: int) -> SeriesInfo:
+        """A série com as temporadas (sem os especiais, temporada 0)."""
+        route = f"tv/{tmdb_id}"
+        details = self._cached_api(route, {"language": self._config.language}, TMDB_SEASON_FRESH)
+        english = self._cached_api(route, {"language": "en-US"}, TMDB_SEASON_FRESH)
+        info = MediaInfo.from_tmdb(MediaKind.SERIES, details, _str(english.get("overview")))
+        info = replace(info, english=_str(english.get("name")) or info.title)
+        raw = details.get("seasons")
+        seasons = [
+            TmdbSeason(
+                number=_int(item.get("season_number")),
+                name=_str(item.get("name")),
+                episodes=_int(item.get("episode_count")),
+                air_date=_str(item.get("air_date")),
+            )
+            for item in (raw if isinstance(raw, list) else [])
+            if isinstance(item, dict) and _int(item.get("season_number")) > 0
+        ]
+        return SeriesInfo(info=info, seasons=sorted(seasons, key=lambda season: season.number))
+
+    def season(self, tmdb_id: int, number: int) -> list[TmdbEpisode]:
+        route = f"tv/{tmdb_id}/season/{number}"
+        data = self._cached_api(route, {"language": self._config.language}, TMDB_SEASON_FRESH)
+        raw = data.get("episodes")
+        episodes = [
+            TmdbEpisode(
+                number=_int(item.get("episode_number")),
+                name=_str(item.get("name")),
+                air_date=_str(item.get("air_date")),
+                runtime=_int(item.get("runtime")),
+            )
+            for item in (raw if isinstance(raw, list) else [])
+            if isinstance(item, dict) and _int(item.get("episode_number")) > 0
+        ]
+        return sorted(episodes, key=lambda episode: episode.number)
 
 
 # ---------- aplicação ----------
@@ -1724,8 +2001,11 @@ class App:
             kind = MediaKind.SERIES if guess.is_series else MediaKind.MOVIE
         return self.tmdb.lookup(kind, guess.title, guess.year)
 
-    def poster(self, kind: MediaKind, tmdb_id: int) -> bytes:
+    def poster(self, kind: MediaKind, tmdb_id: int, poster: str = "") -> bytes:
+        """O poster da cache; com `poster` (o caminho no TMDB), descarrega-o se ainda não estiver lá."""
         path = self.tmdb.poster_file(kind, tmdb_id)
+        if tmdb_id > 0 and poster and not path.is_file():
+            self.tmdb.save_poster(kind, tmdb_id, poster)
         if tmdb_id <= 0 or not path.is_file():
             raise AppError(HTTPStatus.NOT_FOUND, "sem poster")
         return path.read_bytes()
@@ -1762,6 +2042,32 @@ class App:
     def library(self) -> Library:
         library = self.config.library
         return scan_library(library.movies, library.series)
+
+    def picks(self, kind: MediaKind, items: list[MediaInfo]) -> list[Pick]:
+        library = self.library()
+        folders = library.movies if kind is MediaKind.MOVIE else library.series
+        owned = {title_key(guess_video(folder.title).title) for folder in folders}
+        return [
+            Pick(info=item, owned=bool({title_key(item.title), title_key(item.english)} & owned))
+            for item in items
+        ]
+
+    def series_view(self, tmdb_id: int) -> SeriesView:
+        """A série do TMDB com as temporadas, e os episódios de cada uma que já estão na biblioteca."""
+        details = self.tmdb.series(tmdb_id)
+        info = details.info
+        have: list[SeasonHave] = []
+        for series in self.library().series:
+            name = guess_video(series.title).title
+            if not (same_show(info.english, name) or same_show(info.title, name)):
+                continue
+            for season in series.seasons:
+                numbers = sorted(
+                    {episode.episode for episode in season.episodes if episode.episode is not None}
+                )
+                if season.number and numbers:
+                    have.append(SeasonHave(season=season.number, episodes=numbers))
+        return SeriesView(info=info, seasons=details.seasons, have=have)
 
     def videos(self, torrent_hash: str) -> list[Video]:
         torrent = self.qbit.torrent(torrent_hash)
@@ -2294,8 +2600,41 @@ class Handler(BaseHTTPRequestHandler):
                 kind = params.get("kind")
                 info = app.info(params.get("name", ""), MediaKind(kind) if kind else None)
                 self._json(info.to_json() if info else None)
+            case ("GET", "/api/series/search"):
+                name = params.get("name", "").strip()
+                if not name:
+                    raise AppError(HTTPStatus.BAD_REQUEST, "falta o nome da série")
+                episode = params.get("episode")
+                reply = search_series(
+                    app.config,
+                    name,
+                    int(params.get("season", "1")),
+                    int(episode) if episode else None,
+                    params.get("indexer", ""),
+                )
+                self._json(asdict(reply))
+            case ("GET", "/api/tmdb/find"):
+                media = MediaKind(params.get("kind", "series"))
+                found = app.tmdb.find(media, params.get("q", ""))
+                self._json([asdict(pick) for pick in app.picks(media, found)])
+            case ("GET", "/api/tmdb/discover"):
+                media = MediaKind(params.get("kind", "movie"))
+                chart = Chart(params.get("chart", "trending"))
+                found = app.tmdb.discover(chart, media, int(params.get("page", "1")))
+                self._json([asdict(pick) for pick in app.picks(media, found)])
+            case ("GET", "/api/tmdb/similar"):
+                media = MediaKind(params.get("kind", "movie"))
+                found = app.tmdb.similar(media, int(params.get("id", "0")))
+                self._json([asdict(pick) for pick in app.picks(media, found)])
+            case ("GET", "/api/tmdb/series"):
+                self._json(asdict(app.series_view(int(params.get("id", "0")))))
+            case ("GET", "/api/tmdb/season"):
+                episodes = app.tmdb.season(int(params.get("id", "0")), int(params.get("season", "1")))
+                self._json([asdict(episode) for episode in episodes])
             case ("GET", "/api/poster"):
-                image = app.poster(MediaKind(params.get("kind", "")), int(params.get("id", "0")))
+                image = app.poster(
+                    MediaKind(params.get("kind", "")), int(params.get("id", "0")), params.get("path", "")
+                )
                 content_type = "image/png" if image.startswith(b"\x89PNG") else "image/jpeg"
                 self._send(HTTPStatus.OK, image, content_type, "private, max-age=604800")
             case _:

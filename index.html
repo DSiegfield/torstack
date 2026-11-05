@@ -106,6 +106,29 @@
   .recent .chip small { color: var(--muted); margin-left: 4px; }
   .recent .chip:hover small { color: inherit; }
   button.link { background: none; border: 0; color: var(--muted); padding: 2px 4px; font-size: 12px; text-decoration: underline; }
+  .series-form input[type=number] { width: 110px; }
+  .seasons { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0 4px; }
+  .seasons .chip small { margin-left: 4px; opacity: .8; }
+  .ep { display: grid; grid-template-columns: 3.2em minmax(0, 1fr) auto; gap: 4px 10px; align-items: center;
+    padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  .ep:last-child { border-bottom: 0; }
+  .ep .what { min-width: 0; word-break: break-word; }
+  .ep .what small, .ep .best small { color: var(--muted); display: block; }
+  .ep .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+  .ep .more { grid-column: 2 / -1; }
+  .ep .more table { font-size: 13px; }
+  .ep.owned .num-ep { background: rgb(158 206 106 / .2); color: var(--good); }
+  .ep.future { opacity: .55; }
+  .num-ep { font-size: 12px; padding: 1px 6px; border-radius: 4px; background: var(--panel-2); text-align: center; font-variant-numeric: tabular-nums; }
+  .badge.have { color: var(--good); border-color: rgb(158 206 106 / .5); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 0; text-align: left;
+    overflow: hidden; display: flex; flex-direction: column; }
+  .tile .img { aspect-ratio: 2 / 3; background: var(--panel-2); display: grid; place-items: center; color: var(--muted); font-size: 12px; }
+  .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile .cap { padding: 8px 10px; font-size: 13px; }
+  .tile .cap small { color: var(--muted); display: block; }
+  .pick-line { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0 0; }
   kbd { font: 11px ui-monospace, monospace; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel-2); }
 </style>
 </head>
@@ -117,6 +140,8 @@
     <nav class="tabs" aria-label="Vistas">
       <button type="button" data-view="downloads" aria-current="page" title="Tecla 1" aria-keyshortcuts="1">Pesquisa e downloads</button>
       <button type="button" data-view="library" title="Tecla 2" aria-keyshortcuts="2">Biblioteca</button>
+      <button type="button" data-view="series" title="Tecla 3" aria-keyshortcuts="3">Séries</button>
+      <button type="button" data-view="discover" title="Tecla 4" aria-keyshortcuts="4">Descobrir</button>
     </nav>
   </header>
 
@@ -177,6 +202,49 @@
     <h2>Séries</h2>
     <div class="cards" id="lib-series"><div class="empty">A carregar…</div></div>
   </section>
+
+  <section id="view-series" hidden>
+    <form class="search series-form" id="series-form">
+      <input type="search" id="series-q" placeholder="Nome da série… (/)" autocomplete="off" aria-label="Nome da série" aria-keyshortcuts="/">
+      <input type="number" id="series-season" min="1" max="99" value="1" aria-label="Temporada" title="Temporada">
+      <button class="primary" type="submit">Procurar</button>
+    </form>
+    <p class="note" id="series-note"></p>
+    <div class="cards" id="series-matches"></div>
+    <div id="series-show" hidden>
+      <div class="card media" id="series-head"></div>
+      <div class="seasons" id="series-seasons"></div>
+      <p class="note" id="season-note"></p>
+      <div class="filters" id="season-filters" hidden>
+        <select id="s-res" aria-label="Resolução">
+          <option value="">Todas as resoluções</option>
+          <option value="2160p">2160p</option>
+          <option value="1080p">1080p</option>
+          <option value="720p">720p</option>
+          <option value="SD">SD</option>
+        </select>
+        <label><input type="checkbox" id="s-cam"> esconder CAM</label>
+        <label><input type="checkbox" id="s-dead"> mostrar 0 seeders</label>
+        <button type="button" class="small" id="season-missing" hidden>Descarregar os que faltam</button>
+      </div>
+      <div id="season-packs" hidden>
+        <h2>Temporada inteira</h2>
+        <div class="table-wrap"><table><tbody id="season-pack-list"></tbody></table></div>
+      </div>
+      <h2>Episódios</h2>
+      <div class="table-wrap" id="season-episodes"><div class="empty">Escolhe uma temporada.</div></div>
+    </div>
+  </section>
+
+  <section id="view-discover" hidden>
+    <div class="filters">
+      <span id="disc-kinds"></span>
+      <span id="disc-charts"></span>
+    </div>
+    <p class="note" id="disc-note"></p>
+    <div class="grid" id="disc-grid"></div>
+    <p style="text-align:center;margin:16px 0 0"><button type="button" id="disc-more" hidden>Mais</button></p>
+  </section>
 </main>
 
 <dialog id="subs">
@@ -209,6 +277,7 @@
 <dialog id="info">
   <h3 id="info-title">Info</h3>
   <div id="info-body"></div>
+  <div class="pick-line" id="info-actions"></div>
   <p style="text-align:right;margin:14px 0 0"><button id="info-close">Fechar</button></p>
 </dialog>
 
@@ -244,7 +313,7 @@ const filters = {resolution: "", tags: new Set(), hideCam: true, showDead: false
 // O localStorage pode falhar (janela privada, dados bloqueados): a página funciona igual, só não se lembra.
 const PREFS_KEY = "torstack.prefs";
 const RECENT_MAX = 10;
-const prefs = {recent: [], cat: "ALL"};
+const prefs = {recent: [], cat: "ALL", discKind: "movie", discChart: "trending"};
 function loadPrefs() {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "null"); } catch { return; }
@@ -253,6 +322,8 @@ function loadPrefs() {
     prefs.recent = saved.recent.filter((r) => r && typeof r.q === "string" && typeof r.cat === "string").slice(0, RECENT_MAX);
   }
   if (typeof saved.cat === "string") prefs.cat = saved.cat;
+  if (saved.discKind === "movie" || saved.discKind === "series") prefs.discKind = saved.discKind;
+  if (["trending", "popular", "top_rated", "current"].includes(saved.discChart)) prefs.discChart = saved.discChart;
   const f = saved.filters;
   if (f && typeof f === "object") {
     if (typeof f.resolution === "string") filters.resolution = f.resolution;
@@ -262,7 +333,8 @@ function loadPrefs() {
   }
 }
 function savePrefs() {
-  const data = {recent: prefs.recent, cat: prefs.cat, filters: {...filters, tags: [...filters.tags]}};
+  const data = {recent: prefs.recent, cat: prefs.cat, discKind: prefs.discKind, discChart: prefs.discChart,
+    filters: {...filters, tags: [...filters.tags]}};
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(data)); } catch { /* fica só nesta sessão */ }
 }
 loadPrefs();
@@ -307,8 +379,11 @@ async function refreshStatus() {
   try {
     const s = await api("/api/status");
     subsAvailable = s.subtitles;
-    if (s.tmdb && !tmdbAvailable) { tmdbAvailable = true; if (library) renderLibrary(); }
+    const changed = s.tmdb !== tmdbAvailable;
     tmdbAvailable = s.tmdb;
+    if (changed && tmdbAvailable && library) renderLibrary();
+    if (changed && !$("view-series").hidden) prepareSeries();
+    if (changed && !$("view-discover").hidden) prepareDiscover();
     $("pills").innerHTML = Object.entries(s.services)
       .map(([k, up]) => `<span class="pill ${up ? "up" : "down"}">${SERVICE_NAMES[k] || k}</span>`).join("")
       + `<span class="pill ${s.subtitles ? "up" : "down"}" title="${s.subtitles ? "" : "Falta configurar ~/.config/torstack/app.toml"}">Legendas</span>`;
@@ -836,6 +911,7 @@ function renderLibrary() {
       </details>`).join("");
       return `<div class="card media"${mediaAttrs("series", s.title)}><div class="body"><div class="row">
         <div class="name">${esc(s.title)}</div>
+        <button class="small" data-lib="${libRef({kind: "series", name: s.title, season: Math.max(1, ...s.seasons.map((x) => x.number))})}" title="Temporadas e episódios em falta">Episódios</button>
         <button class="small" data-lib="${libRef({kind: "open", path: s.folder})}">Abrir pasta</button>
       </div><div class="meta">${[plural(s.seasons.filter((x) => x.number).length, "temporada", "temporadas"), plural(episodes.length, "episódio", "episódios")].filter(Boolean).join(" · ")} · ${size(episodes.reduce((sum, v) => sum + v.size, 0))} · ${dayOf(s.added)}</div><div class="about"></div>${seasons}</div></div>`;
     }).join("");
@@ -873,9 +949,14 @@ function pumpInfo() {
 function posterHtml(info) {
   return info.poster ? `<div class="poster"><img alt="" loading="lazy" src="/api/poster?kind=${info.kind}&id=${info.tmdb_id}"></div>` : "";
 }
-function factsHtml(info) {
+// "Ruptura · Severance (2022)"
+function mediaName(info) {
+  const english = info.english && info.english !== info.title ? ` · ${info.english}` : "";
+  return `${info.title}${english}${info.year ? ` (${info.year})` : ""}`;
+}
+function factsHtml(info, named = true) {
   const facts = [
-    `${esc(info.title)}${info.year ? ` (${info.year})` : ""}`,
+    named ? `${esc(info.title)}${info.year ? ` (${info.year})` : ""}` : "",
     info.votes ? `★ ${info.rating.toFixed(1)}` : "",
     info.runtime ? `${info.runtime} min` : "",
     info.genres.map(esc).join(", "),
@@ -894,6 +975,7 @@ function fillMedia() {
 }
 async function showInfo(name) {
   $("info-title").textContent = name;
+  $("info-actions").innerHTML = "";
   $("info-body").innerHTML = '<p class="note">A procurar no TMDB…</p>';
   $("info").showModal();
   const info = await infoFor(name);
@@ -928,6 +1010,8 @@ document.querySelector("#view-library").addEventListener("click", async (event) 
   if (item.kind === "open") {
     try { const r = await api("/api/open", {path: item.path}); toast(`A abrir ${r.folder}`); }
     catch (error) { toast(error.message, true); }
+  } else if (item.kind === "series") {
+    openSeriesByName(item.name, item.season);
   } else if (item.kind === "subs") {
     openSubtitlesFor({paths: item.videos.map((v) => v.path)}, item.name, item.selected);
   } else if (item.videos.length === 1) {
@@ -943,40 +1027,408 @@ document.querySelector("#view-library").addEventListener("click", async (event) 
 // a lista muda ao guardar/acertar legendas: ao fechar o diálogo volta a ler a biblioteca
 $("subs").addEventListener("close", () => { if (!subsSource.hash) refreshLibrary(); });
 
+const VIEWS = {downloads: "", library: "biblioteca", series: "series", discover: "descobrir"};
 function showView(view) {
   for (const button of document.querySelectorAll("nav.tabs button")) {
     button.setAttribute("aria-current", button.dataset.view === view ? "page" : "false");
   }
-  $("view-downloads").hidden = view !== "downloads";
-  $("view-library").hidden = view !== "library";
+  for (const name of Object.keys(VIEWS)) $(`view-${name}`).hidden = name !== view;
   if (view === "library") refreshLibrary();
+  if (view === "series") prepareSeries();
+  if (view === "discover") prepareDiscover();
+}
+function goView(view) {
+  history.replaceState(null, "", "#" + VIEWS[view]);
+  showView(view);
 }
 document.querySelector("nav.tabs").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-view]");
-  if (!button) return;
-  history.replaceState(null, "", button.dataset.view === "library" ? "#biblioteca" : "#");
-  showView(button.dataset.view);
+  if (button) goView(button.dataset.view);
 });
-showView(location.hash === "#biblioteca" ? "library" : "downloads");
+const fromHash = Object.keys(VIEWS).find((v) => VIEWS[v] && "#" + VIEWS[v] === location.hash);
 
-// Atalhos: / pesquisa (na vista aberta), 1 e 2 mudam de vista, Esc dentro da pesquisa limpa-a e sai.
+// Atalhos: / pesquisa (na vista aberta), 1-4 mudam de vista, Esc dentro da pesquisa limpa-a e sai.
 function typing(target) {
   return target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName));
 }
+const FIELDS = {downloads: "q", library: "lib-filter", series: "series-q"};
 document.addEventListener("keydown", (event) => {
   if (event.ctrlKey || event.metaKey || event.altKey || document.querySelector("dialog[open]")) return;
-  const field = $("view-library").hidden ? $("q") : $("lib-filter");
-  if (event.key === "Escape" && event.target === field) {
+  const view = Object.keys(VIEWS).find((v) => !$(`view-${v}`).hidden);
+  const field = FIELDS[view] ? $(FIELDS[view]) : null;
+  if (field && event.key === "Escape" && event.target === field) {
     if (field === $("lib-filter") && field.value) { field.value = ""; renderLibrary(); }
     field.blur(); return;
   }
   if (typing(event.target)) return;
-  if (event.key === "/") { event.preventDefault(); field.focus(); field.select(); }
-  else if (event.key === "1" || event.key === "2") {
-    document.querySelector(`nav.tabs button[data-view=${event.key === "1" ? "downloads" : "library"}]`).click();
-  }
+  if (event.key === "/" && field) { event.preventDefault(); field.focus(); field.select(); }
+  else if (/^[1-4]$/.test(event.key)) goView(Object.keys(VIEWS)[Number(event.key) - 1]);
 });
 
+// ---------- séries: temporadas e episódios ----------
+// Com o TMDB: escolhe-se a série, vêem-se as temporadas e os episódios (com o que já está na biblioteca).
+// Sem ele: nome + número da temporada, e os episódios saem dos próprios torrents.
+const SCOPE = {season: "temporada inteira", seasons: "várias temporadas"};
+const show = {id: 0, name: "", info: null, seasons: [], have: {}, season: 0, episodes: [], hits: [], run: 0, waiting: new Set(), failed: []};
+let seriesReady = false;
+
+function prepareSeries() {
+  $("series-season").hidden = tmdbAvailable;
+  $("s-res").value = filters.resolution; $("s-cam").checked = filters.hideCam; $("s-dead").checked = filters.showDead;
+  if (!seriesReady) { seriesReady = true; if (!$("series-q").value) $("series-q").focus(); }
+}
+function today() { return new Date().toISOString().slice(0, 10); }
+function dateOf(iso) { return iso ? new Date(iso + "T12:00:00").toLocaleDateString("pt-PT") : ""; }
+function epTag(n) { return "E" + String(n).padStart(2, "0"); }
+function tileImg(info) {
+  return info.poster
+    ? `<img alt="" loading="lazy" src="/api/poster?${new URLSearchParams({kind: info.kind, id: info.tmdb_id, path: info.poster})}">`
+    : "sem capa";
+}
+
+$("series-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const name = $("series-q").value.trim();
+  if (!name) return;
+  if (tmdbAvailable) findSeries(name);
+  else openManualSeries(name, Math.max(1, Number($("series-season").value) || 1));
+});
+
+async function findSeries(name, season, auto = false) {
+  $("series-note").className = "note"; $("series-note").textContent = "A procurar no TMDB…";
+  $("series-matches").innerHTML = "";
+  let picks;
+  try { picks = await api(`/api/tmdb/find?${new URLSearchParams({kind: "series", q: name})}`); }
+  catch (error) { $("series-note").className = "note bad"; $("series-note").textContent = error.message; return; }
+  if (picks.length === 0) { $("series-note").textContent = "O TMDB não conhece nenhuma série com esse nome."; return; }
+  // só uma, ou vindo da biblioteca e o primeiro é a mesma série: abre logo
+  const key = (t) => t.toLocaleLowerCase("pt").normalize("NFKD").replace(/[^a-z0-9]+/g, " ").trim();
+  if (picks.length === 1 || auto && [picks[0].info.title, picks[0].info.english].some((t) => key(t) === key(name))) {
+    $("series-note").textContent = ""; openSeries(picks[0].info.tmdb_id, season); return;
+  }
+  $("series-note").textContent = "Qual delas?";
+  $("series-show").hidden = true;
+  $("series-matches").innerHTML = picks.slice(0, 8).map((p) => `<div class="card media">
+    ${p.info.poster ? `<div class="poster">${tileImg(p.info)}</div>` : ""}
+    <div class="body"><div class="row"><div class="name">${esc(p.info.title)}${p.info.year ? ` (${p.info.year})` : ""}${p.owned ? '<span class="badges"><span class="badge have">na biblioteca</span></span>' : ""}</div>
+      <button class="small primary" data-series="${p.info.tmdb_id}">Escolher</button></div>
+      <div class="about"><div class="facts">${p.info.english && p.info.english !== p.info.title ? esc(p.info.english) + " · " : ""}${p.info.votes ? "★ " + p.info.rating.toFixed(1) : ""}</div>${p.info.overview ? `<p>${esc(p.info.overview)}</p>` : ""}</div></div></div>`).join("");
+}
+$("series-matches").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-series]");
+  if (button) openSeries(Number(button.dataset.series));
+});
+
+function openSeriesByName(name, season) {
+  goView("series");
+  $("series-q").value = name;
+  if (tmdbAvailable) findSeries(name, season, true);
+  else { $("series-season").value = season; openManualSeries(name, season); }
+}
+
+async function openSeries(id, season) {
+  $("series-matches").innerHTML = "";
+  $("series-note").className = "note"; $("series-note").textContent = "A abrir…";
+  let view;
+  try { view = await api(`/api/tmdb/series?id=${id}`); }
+  catch (error) { $("series-note").className = "note bad"; $("series-note").textContent = error.message; return; }
+  $("series-note").textContent = "";
+  Object.assign(show, {id, name: view.info.english || view.info.title, info: view.info, seasons: view.seasons,
+    have: Object.fromEntries(view.have.map((h) => [h.season, new Set(h.episodes)]))});
+  $("series-q").value = show.name;
+  $("series-head").innerHTML = `${posterHtml(view.info)}<div class="body"><div class="row"><div class="name">${esc(mediaName(view.info))}</div></div><div class="about">${factsHtml(view.info, false)}</div></div>`;
+  $("series-show").hidden = false;
+  renderSeasonChips();
+  const aired = show.seasons.filter((x) => x.air_date && x.air_date <= today());
+  const pick = season && show.seasons.some((x) => x.number === season) ? season : (aired.at(-1) || show.seasons.at(-1) || {number: 1}).number;
+  openSeason(pick);
+}
+
+function openManualSeries(name, season) {
+  Object.assign(show, {id: 0, name, info: null, seasons: [], have: {}});
+  $("series-matches").innerHTML = "";
+  $("series-note").className = "note";
+  $("series-note").textContent = "Sem o TMDB não sei os episódios nem as temporadas que existem: mostro o que os torrents trazem. (Chave em [tmdb] no app.toml.)";
+  $("series-head").innerHTML = `<div class="body"><div class="row"><div class="name">${esc(name)}</div>
+    <button class="small" data-step="-1"${season <= 1 ? " disabled" : ""}>← T${season - 1}</button>
+    <button class="small" data-step="1">T${season + 1} →</button></div></div>`;
+  $("series-seasons").innerHTML = "";
+  $("series-show").hidden = false;
+  openSeason(season);
+}
+$("series-head").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-step]");
+  if (!button) return;
+  const season = show.season + Number(button.dataset.step);
+  $("series-season").value = season;
+  openManualSeries(show.name, season);
+});
+
+function renderSeasonChips() {
+  $("series-seasons").innerHTML = show.seasons.map((x) => {
+    const have = show.have[x.number]?.size || 0;
+    const what = have ? `${have}/${x.episodes}` : x.air_date && x.air_date > today() ? dateOf(x.air_date) : x.air_date ? x.air_date.slice(0, 4) : "sem data";
+    return `<button type="button" class="chip small" data-season="${x.number}" aria-pressed="${x.number === show.season}" title="${esc(x.name)} · ${x.episodes} episódios">T${x.number}<small>${esc(what)}</small></button>`;
+  }).join("");
+}
+$("series-seasons").addEventListener("click", (event) => {
+  const chip = event.target.closest("button[data-season]");
+  if (chip) openSeason(Number(chip.dataset.season));
+});
+
+async function openSeason(number) {
+  show.run++;  // o que ainda vier da temporada anterior fica de fora
+  show.waiting = new Set();
+  show.season = number;
+  show.episodes = []; show.hits = [];
+  renderSeasonChips();
+  $("season-filters").hidden = true;
+  if (show.id) {
+    try { show.episodes = await api(`/api/tmdb/season?id=${show.id}&season=${number}`); }
+    catch (error) { toast(error.message, true); }
+  }
+  renderSeason();
+  const meta = show.seasons.find((x) => x.number === number);
+  if (meta && (!meta.air_date || meta.air_date > today())) {
+    $("season-note").textContent = meta.air_date ? `Esta temporada estreia a ${dateOf(meta.air_date)}.` : "Esta temporada ainda não tem data.";
+    return;
+  }
+  searchSeason();
+}
+
+// Um pedido por indexer, em paralelo, como na pesquisa normal; o "Procurar" de um episódio junta-se aos mesmos resultados.
+async function searchSeason(episode) {
+  const run = episode === undefined ? ++show.run : show.run;
+  const season = show.season, name = show.name;
+  let indexers;
+  try { indexers = await api("/api/indexers"); }
+  catch (error) { $("season-note").className = "note bad"; $("season-note").textContent = error.message; return; }
+  if (episode === undefined) { show.waiting = new Set(); show.failed = []; }
+  const tag = (ix) => episode === undefined ? ix : `${ix} (${epTag(episode)})`;
+  for (const ix of indexers) show.waiting.add(tag(ix));
+  renderSeason();
+  await Promise.all(indexers.map(async (ix) => {
+    const params = new URLSearchParams({name, season, indexer: ix, ...(episode === undefined ? {} : {episode})});
+    try {
+      const data = await api(`/api/series/search?${params}`);
+      if (run !== show.run) return;
+      mergeHits(data.hits);
+      show.failed.push(...data.failures.map((f) => f.name));
+    } catch { if (run === show.run) show.failed.push(ix); }
+    if (run !== show.run) return;
+    show.waiting.delete(tag(ix));
+    renderSeason();
+  }));
+}
+function mergeHits(incoming) {
+  for (const h of incoming) {
+    const key = h.result.infohash || h.result.link;
+    const same = show.hits.find((x) => (x.result.infohash || x.result.link) === key);
+    if (!same) { show.hits.push({...h, result: {...h.result, trackers: [h.result.tracker]}}); continue; }
+    if (!same.result.trackers.includes(h.result.tracker)) same.result.trackers.push(h.result.tracker);
+    if (h.result.seeders > same.result.seeders) same.result = {...h.result, trackers: same.result.trackers};
+  }
+}
+
+function hitRow(h, i) {
+  const r = h.result;
+  const seedClass = r.seeders === 0 ? "none" : r.seeders < 5 ? "low" : "";
+  const what = h.scope === "episode" ? (h.first_episode === h.last_episode ? epTag(h.first_episode) : `${epTag(h.first_episode)}–${epTag(h.last_episode)}`) : SCOPE[h.scope];
+  return `<tr>
+    <td class="title">${esc(r.title)}${badges(r)}<small>${esc(what)} · ${esc(r.trackers.join(", "))}</small></td>
+    <td class="num">${size(r.size)}</td>
+    <td class="num"><span class="seed ${seedClass}">${r.seeders}</span> / ${r.peers}</td>
+    <td class="num">${ago(r.published)}</td>
+    <td class="actions"><button class="small" data-hit="${i}"${r.added ? " disabled" : ""}>${r.added ? "Adicionado" : "Download"}</button></td>
+  </tr>`;
+}
+
+function renderSeason() {
+  const hits = show.hits.filter((h) => visible(h.result)).sort((a, b) => b.result.seeders - a.result.seeders);
+  const packs = hits.filter((h) => h.scope !== "episode").sort((a, b) => (a.scope === "season" ? 0 : 1) - (b.scope === "season" ? 0 : 1) || b.result.seeders - a.result.seeders);
+  $("season-packs").hidden = packs.length === 0;
+  $("season-pack-list").innerHTML = packs.slice(0, 12).map((h) => hitRow(h, show.hits.indexOf(h))).join("");
+
+  // os episódios: os do TMDB, ou os números que aparecem nos torrents
+  const have = show.have[show.season] || new Set();
+  const numbers = show.episodes.length ? show.episodes.map((e) => e.number)
+    : [...new Set(show.hits.filter((h) => h.scope === "episode").flatMap((h) => Array.from({length: h.last_episode - h.first_episode + 1}, (_, k) => h.first_episode + k)))].sort((a, b) => a - b);
+  const byNumber = Object.fromEntries(show.episodes.map((e) => [e.number, e]));
+  const now = today();
+  show.missing = [];
+  $("season-episodes").innerHTML = numbers.length === 0
+    ? `<div class="empty">${show.waiting.size ? "A procurar…" : "Nenhum episódio desta temporada nos torrents."}</div>`
+    : numbers.map((n) => {
+      const e = byNumber[n];
+      const future = e && (!e.air_date || e.air_date > now);
+      const owned = have.has(n);
+      const options = hits.filter((h) => h.scope === "episode" && h.first_episode <= n && n <= h.last_episode);
+      const best = options[0];
+      if (!owned && !future && best && !best.result.added) show.missing.push(best);
+      const info = e ? `${esc(e.name)}<small>${[e.air_date ? (future ? "sai a " : "") + dateOf(e.air_date) : "sem data", e.runtime ? e.runtime + " min" : ""].filter(Boolean).join(" · ")}</small>` : "";
+      const bestText = best ? `<span class="best">${badges(best.result)} <small>${size(best.result.size)} · ${best.result.seeders} seeders</small></span>`
+        : show.hits.some((h) => h.scope === "episode" && h.first_episode <= n && n <= h.last_episode) ? '<span class="note" style="margin:0">nenhum com estes filtros</span>' : "";
+      const acts = future ? "" : [
+        owned ? '<span class="badge have">na biblioteca</span>' : "",
+        best ? `<button class="small${owned ? "" : " primary"}" data-hit="${show.hits.indexOf(best)}"${best.result.added ? " disabled" : ""}>${best.result.added ? "Adicionado" : "Download"}</button>` : "",
+        options.length > 1 ? `<button class="small" data-more="${n}" aria-expanded="false">+${options.length - 1}</button>` : "",
+        `<button class="small" data-episode="${n}" title="Procurar só este episódio">Procurar</button>`,
+      ].join(" ");
+      return `<div class="ep${owned ? " owned" : ""}${future ? " future" : ""}">
+        <span class="num-ep">${epTag(n)}</span>
+        <div class="what">${info || (best ? esc(best.result.title) : "")}</div>
+        <div class="acts">${owned ? "" : bestText}${acts}</div>
+        <div class="more" data-more-of="${n}" hidden><div class="table-wrap"><table><tbody>${options.slice(1, 15).map((h) => hitRow(h, show.hits.indexOf(h))).join("")}</tbody></table></div></div>
+      </div>`;
+    }).join("");
+
+  $("season-filters").hidden = show.hits.length === 0;
+  $("season-missing").hidden = show.missing.length === 0;
+  $("season-missing").textContent = `Descarregar os que faltam (${show.missing.length})`;
+  const hidden = show.hits.length - hits.length;
+  let text = show.hits.length ? `${hits.length} torrents desta temporada` : "";
+  if (hidden) text += ` (${hidden} escondidos pelos filtros)`;
+  if (have.size) text += ` · ${have.size} episódio${have.size > 1 ? "s" : ""} já na biblioteca`;
+  if (show.waiting.size) text += `${text ? " · " : ""}à espera de: ${[...show.waiting].join(", ")}`;
+  if (show.failed.length) text += ` · sem resposta de: ${[...new Set(show.failed)].join(", ")}`;
+  $("season-note").className = "note";
+  $("season-note").textContent = text;
+}
+
+async function addHit(h, button) {
+  if (button) button.disabled = true;
+  try {
+    await api("/api/add", {link: h.result.link});
+    h.result.added = true;
+    toast(`A descarregar: ${h.result.title}`);
+    refreshTorrents();
+  } catch (error) { if (button) button.disabled = false; toast(error.message, true); }
+}
+$("view-series").addEventListener("click", async (event) => {
+  const add = event.target.closest("button[data-hit]");
+  if (add) { await addHit(show.hits[Number(add.dataset.hit)], add); renderSeason(); return; }
+  const more = event.target.closest("button[data-more]");
+  if (more) {
+    const box = document.querySelector(`[data-more-of="${more.dataset.more}"]`);
+    box.hidden = !box.hidden; more.setAttribute("aria-expanded", String(!box.hidden)); return;
+  }
+  const one = event.target.closest("button[data-episode]");
+  if (one) { one.disabled = true; searchSeason(Number(one.dataset.episode)); }
+});
+$("season-missing").addEventListener("click", async () => {
+  const list = show.missing.slice();
+  if (!list.length || !confirm(`Descarregar ${list.length} episódio${list.length > 1 ? "s" : ""} (a versão com mais seeders de cada, com os filtros de cima)?`)) return;
+  // o mesmo torrent pode trazer vários episódios
+  for (const h of [...new Set(list)]) await addHit(h);
+  renderSeason();
+});
+// os filtros são os mesmos da pesquisa normal
+$("s-res").value = filters.resolution;
+$("s-cam").checked = filters.hideCam;
+$("s-dead").checked = filters.showDead;
+function syncFilters() {
+  $("f-res").value = filters.resolution; $("f-cam").checked = filters.hideCam; $("f-dead").checked = filters.showDead;
+  $("s-res").value = filters.resolution; $("s-cam").checked = filters.hideCam; $("s-dead").checked = filters.showDead;
+  savePrefs(); renderSeason(); searchStatus();
+}
+$("s-res").addEventListener("change", () => { filters.resolution = $("s-res").value; syncFilters(); });
+$("s-cam").addEventListener("change", () => { filters.hideCam = $("s-cam").checked; syncFilters(); });
+$("s-dead").addEventListener("change", () => { filters.showDead = $("s-dead").checked; syncFilters(); });
+
+// ---------- descobrir (TMDB) ----------
+const KINDS = {movie: "Filmes", series: "Séries"};
+const CHARTS = {trending: "Em alta", popular: "Populares", top_rated: "Mais bem avaliados", current: {movie: "Nos cinemas", series: "Com episódios a sair"}};
+const disc = {items: [], page: 1, similarOf: null, run: 0, loaded: false};
+
+function chartName(chart) { const c = CHARTS[chart]; return typeof c === "string" ? c : c[prefs.discKind]; }
+function renderDiscChips() {
+  $("disc-kinds").innerHTML = Object.entries(KINDS).map(([k, label]) =>
+    `<button type="button" class="chip small" data-kind="${k}" aria-pressed="${k === prefs.discKind && !disc.similarOf}">${label}</button>`).join(" ");
+  $("disc-charts").innerHTML = Object.keys(CHARTS).map((c) =>
+    `<button type="button" class="chip small" data-chart="${c}" aria-pressed="${c === prefs.discChart && !disc.similarOf}">${esc(chartName(c))}</button>`).join(" ");
+}
+function prepareDiscover() {
+  renderDiscChips();
+  if (!tmdbAvailable) {
+    $("disc-note").className = "note warn";
+    $("disc-note").textContent = "Descobrir usa o TMDB: falta a chave em [tmdb] api_key no ~/.config/torstack/app.toml (grátis em themoviedb.org > Definições > API).";
+    $("disc-grid").innerHTML = ""; $("disc-more").hidden = true; return;
+  }
+  if (!disc.loaded) loadDiscover(1);
+}
+async function loadDiscover(page) {
+  const run = ++disc.run;
+  disc.similarOf = null; disc.page = page; disc.loaded = true;
+  if (page === 1) disc.items = [];
+  renderDiscChips();
+  $("disc-note").className = "note"; $("disc-note").textContent = "A carregar…";
+  try {
+    const items = await api(`/api/tmdb/discover?${new URLSearchParams({kind: prefs.discKind, chart: prefs.discChart, page})}`);
+    if (run !== disc.run) return;
+    const seen = new Set(disc.items.map((p) => p.info.tmdb_id));
+    disc.items.push(...items.filter((p) => !seen.has(p.info.tmdb_id)));
+    $("disc-note").textContent = "";
+    $("disc-more").hidden = items.length === 0;
+  } catch (error) { if (run === disc.run) { $("disc-note").className = "note bad"; $("disc-note").textContent = error.message; } }
+  renderDiscover();
+}
+async function loadSimilar(info) {
+  const run = ++disc.run;
+  disc.similarOf = info; disc.items = [];
+  renderDiscChips(); renderDiscover();
+  $("disc-more").hidden = true;
+  $("disc-note").className = "note"; $("disc-note").textContent = `A procurar parecidos com ${info.title}…`;
+  try {
+    const items = await api(`/api/tmdb/similar?kind=${info.kind}&id=${info.tmdb_id}`);
+    if (run !== disc.run) return;
+    disc.items = items;
+    $("disc-note").innerHTML = `${items.length ? "Parecidos com" : "O TMDB não tem sugestões para"} <b>${esc(info.title)}</b> · <button type="button" class="link" id="disc-back">voltar a ${esc(chartName(prefs.discChart))}</button>`;
+  } catch (error) { if (run === disc.run) { $("disc-note").className = "note bad"; $("disc-note").textContent = error.message; } }
+  renderDiscover();
+}
+function renderDiscover() {
+  $("disc-grid").innerHTML = disc.items.map((p, i) => `<button type="button" class="tile" data-pick="${i}">
+    <div class="img">${tileImg(p.info)}</div>
+    <div class="cap">${esc(p.info.title)}<small>${[p.info.year, p.info.votes ? "★ " + p.info.rating.toFixed(1) : "", p.owned ? "na biblioteca" : ""].filter(Boolean).join(" · ")}</small></div>
+  </button>`).join("");
+}
+$("disc-kinds").addEventListener("click", (event) => {
+  const chip = event.target.closest("button[data-kind]");
+  if (!chip || !tmdbAvailable) return;
+  prefs.discKind = chip.dataset.kind; savePrefs(); loadDiscover(1);
+});
+$("disc-charts").addEventListener("click", (event) => {
+  const chip = event.target.closest("button[data-chart]");
+  if (!chip || !tmdbAvailable) return;
+  prefs.discChart = chip.dataset.chart; savePrefs(); loadDiscover(1);
+});
+$("disc-more").addEventListener("click", () => loadDiscover(disc.page + 1));
+$("disc-note").addEventListener("click", (event) => { if (event.target.id === "disc-back") loadDiscover(1); });
+$("disc-grid").addEventListener("click", (event) => {
+  const tile = event.target.closest("button[data-pick]");
+  if (tile) showPick(disc.items[Number(tile.dataset.pick)]);
+});
+
+function showPick(p) {
+  const info = p.info;
+  $("info-title").textContent = mediaName(info);
+  $("info-body").innerHTML = `<div class="info-box">${posterHtml(info)}<div class="about">${factsHtml(info, false)}</div></div>`;
+  $("info-actions").innerHTML = `${p.owned ? '<span class="badge have">na biblioteca</span>' : ""}
+    <button class="primary" id="pick-search">${info.kind === "series" ? "Temporadas e episódios" : "Procurar torrents"}</button>
+    <button id="pick-similar">Parecidos</button>`;
+  $("pick-search").onclick = () => {
+    $("info").close();
+    if (info.kind === "series") { goView("series"); $("series-q").value = info.english || info.title; openSeries(info.tmdb_id); return; }
+    goView("downloads");
+    $("q").value = [info.english || info.title, info.year].filter(Boolean).join(" ");
+    $("cat").value = "MOVIES";
+    $("search-form").requestSubmit();
+  };
+  $("pick-similar").onclick = () => { $("info").close(); loadSimilar(info); };
+  $("info").showModal();
+}
+
+showView(fromHash || "downloads");
 refreshStatus();
 refreshTorrents();
 setInterval(refreshTorrents, 2000);
