@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import enum
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -30,7 +31,7 @@ import urllib.request
 import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -245,11 +246,24 @@ def _folder(table: dict[str, Any], key: str, default: Path) -> Path:
 
 
 @dataclass(frozen=True)
+class TmdbConfig:
+    """Capas e sinopses do TMDB: chave v3 (api_key) ou token de leitura v4 ("eyJ...")."""
+
+    api_key: str = ""
+    language: str = "pt-PT"
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
+
+
+@dataclass(frozen=True)
 class Config:
     qbit: QbitConfig
     subtitles: SubtitlesConfig
     library: LibraryConfig
     jackett_url: str = "http://127.0.0.1:9117"
+    tmdb: TmdbConfig = TmdbConfig()
 
     @classmethod
     def load(cls) -> Config:
@@ -260,6 +274,7 @@ class Config:
         qbit = _table(data, "qbittorrent")
         subs = _table(data, "opensubtitles")
         library = _table(data, "library")
+        tmdb = _table(data, "tmdb")
         languages = subs.get("languages", list(SubtitlesConfig.languages))
         if not isinstance(languages, list) or not all(isinstance(lang, str) for lang in languages):
             raise ValueError(f"languages tem de ser uma lista de textos em {CONFIG_PATH}")
@@ -287,6 +302,10 @@ class Config:
                 ),
             ),
             jackett_url=_text(_table(data, "jackett"), "url", "http://127.0.0.1:9117"),
+            tmdb=TmdbConfig(
+                api_key=_text(tmdb, "api_key", "").strip(),
+                language=_text(tmdb, "language", TmdbConfig.language),
+            ),
         )
 
 
@@ -1403,6 +1422,220 @@ def scan_library(movies: Path, series: Path) -> Library:
     )
 
 
+# ---------- TMDB (capas, sinopses e notas) ----------
+
+TMDB_API = "https://api.themoviedb.org/3"
+TMDB_IMAGES = "https://image.tmdb.org/t/p/w342"
+TMDB_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "torstack/tmdb"
+TMDB_FRESH = 30 * 24 * 3600
+# "não encontrei" também fica guardado, mas menos tempo (pode aparecer depois)
+TMDB_MISS = 7 * 24 * 3600
+TMDB_POSTER_MAX = 2 * 1024 * 1024
+_POSTER_PATH = re.compile(r"/[A-Za-z0-9_-]+\.(?:jpg|png)")
+
+
+class TmdbPath(enum.Enum):
+    """Como o TMDB chama cada tipo nas rotas da API e no site."""
+
+    MOVIE = "movie"
+    SERIES = "tv"
+
+    @classmethod
+    def of(cls, kind: MediaKind) -> TmdbPath:
+        return cls.MOVIE if kind is MediaKind.MOVIE else cls.SERIES
+
+
+@dataclass(frozen=True)
+class MediaInfo:
+    tmdb_id: int
+    kind: MediaKind
+    title: str
+    year: int | None
+    overview: str
+    rating: float
+    votes: int
+    runtime: int  # minutos (séries: duração de um episódio); 0 = não se sabe
+    genres: list[str]
+    poster: str  # caminho do poster no TMDB ("/abc.jpg") ou ""
+    url: str
+
+    @classmethod
+    def from_tmdb(cls, kind: MediaKind, details: dict[str, Any], overview: str = "") -> MediaInfo:
+        """Os detalhes de movie/{id} ou tv/{id}; overview substitui uma sinopse vazia."""
+        tmdb_id = _int(details.get("id"))
+        if tmdb_id <= 0:
+            raise AppError(HTTPStatus.BAD_GATEWAY, "resposta do TMDB sem id")
+        if kind is MediaKind.MOVIE:
+            title, date, runtime = (
+                _str(details.get("title")),
+                _str(details.get("release_date")),
+                _int(details.get("runtime")),
+            )
+        else:
+            runs = details.get("episode_run_time")
+            first_run = runs[0] if isinstance(runs, list) and runs else 0
+            title, date, runtime = (
+                _str(details.get("name")),
+                _str(details.get("first_air_date")),
+                _int(first_run),
+            )
+        genres = details.get("genres")
+        poster = _str(details.get("poster_path"))
+        return cls(
+            tmdb_id=tmdb_id,
+            kind=kind,
+            title=title,
+            year=int(date[:4]) if re.match(r"\d{4}", date) else None,
+            overview=_str(details.get("overview")).strip() or overview.strip(),
+            rating=round(_float(details.get("vote_average")), 1),
+            votes=_int(details.get("vote_count")),
+            runtime=runtime,
+            genres=[
+                _str(genre.get("name"))
+                for genre in (genres if isinstance(genres, list) else [])
+                if isinstance(genre, dict) and _str(genre.get("name"))
+            ],
+            poster=poster if _POSTER_PATH.fullmatch(poster) else "",
+            url=f"https://www.themoviedb.org/{TmdbPath.of(kind).value}/{tmdb_id}",
+        )
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> MediaInfo:
+        """O que a própria app gravou na cache (to_json)."""
+        year = data.get("year")
+        genres = data.get("genres")
+        poster = _str(data.get("poster"))
+        return cls(
+            tmdb_id=_int(data.get("tmdb_id")),
+            kind=MediaKind(_str(data.get("kind"))),
+            title=_str(data.get("title")),
+            year=year if isinstance(year, int) and not isinstance(year, bool) else None,
+            overview=_str(data.get("overview")),
+            rating=_float(data.get("rating")),
+            votes=_int(data.get("votes")),
+            runtime=_int(data.get("runtime")),
+            genres=[_str(genre) for genre in (genres if isinstance(genres, list) else []) if _str(genre)],
+            poster=poster if _POSTER_PATH.fullmatch(poster) else "",
+            url=_str(data.get("url")),
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {**asdict(self), "kind": self.kind.value}
+
+
+@dataclass(frozen=True)
+class CachedInfo:
+    """Uma entrada da cache: a info, ou None quando o TMDB não encontrou nada."""
+
+    info: MediaInfo | None
+
+
+class Tmdb:
+    def __init__(
+        self,
+        config: TmdbConfig,
+        cache: Path = TMDB_CACHE,
+        fetch: Callable[[str], bytes] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._config = config
+        self._cache = cache
+        self._fetch_url = fetch or self._download
+        self._clock = clock
+
+    @property
+    def configured(self) -> bool:
+        return self._config.configured
+
+    def _download(self, url: str) -> bytes:
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        key = self._config.api_key
+        if key.startswith("eyJ"):
+            headers["Authorization"] = f"Bearer {key}"
+        elif url.startswith(TMDB_API):
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode({"api_key": key})
+        try:
+            return _fetch(urllib.request.Request(url, headers=headers), timeout=15)
+        except urllib.error.HTTPError as error:
+            if error.code == HTTPStatus.UNAUTHORIZED:
+                raise AppError(HTTPStatus.BAD_GATEWAY, "o TMDB recusou a chave ([tmdb] api_key)") from error
+            if error.code == HTTPStatus.NOT_FOUND:
+                raise AppError(HTTPStatus.NOT_FOUND, "o TMDB não tem isto") from error
+            raise AppError(HTTPStatus.BAD_GATEWAY, f"o TMDB respondeu {error.code}") from error
+
+    def _api(self, route: str, params: dict[str, str]) -> dict[str, Any]:
+        query = urllib.parse.urlencode(params)
+        return _json_object(self._fetch_url(f"{TMDB_API}/{route}?{query}"))
+
+    @staticmethod
+    def cache_key(kind: MediaKind, title: str, year: int | None) -> str:
+        text = f"{kind.value}|{' '.join(title.lower().split())}|{year or ''}"
+        return hashlib.sha1(text.encode()).hexdigest()
+
+    def poster_file(self, kind: MediaKind, tmdb_id: int) -> Path:
+        return self._cache / f"poster-{kind.value}-{tmdb_id}.jpg"
+
+    def _read(self, key: str) -> CachedInfo | None:
+        try:
+            entry = _json_object((self._cache / f"{key}.json").read_bytes())
+        except (OSError, ValueError, AppError):
+            return None
+        info = entry.get("info")
+        age = self._clock() - _float(entry.get("at"))
+        if age < 0 or age > (TMDB_FRESH if isinstance(info, dict) else TMDB_MISS):
+            return None
+        try:
+            return CachedInfo(MediaInfo.from_json(info) if isinstance(info, dict) else None)
+        except ValueError:
+            return None
+
+    def _write(self, name: str, body: bytes) -> None:
+        self._cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self._cache, prefix=".tmp-", delete=False) as handle:
+            handle.write(body)
+        os.replace(handle.name, self._cache / name)
+
+    def _find(self, kind: MediaKind, title: str, year: int | None) -> int:
+        """O id do primeiro resultado (com o ano e, se não houver nada, sem ele); 0 se nada."""
+        route = TmdbPath.of(kind).value
+        year_param = "year" if kind is MediaKind.MOVIE else "first_air_date_year"
+        attempts = [{year_param: str(year)}, {}] if year else [{}]
+        for extra in attempts:
+            found = self._api(
+                f"search/{route}",
+                {"query": title, "include_adult": "false", "language": self._config.language, **extra},
+            ).get("results")
+            for item in found if isinstance(found, list) else []:
+                if isinstance(item, dict) and _int(item.get("id")) > 0:
+                    return _int(item.get("id"))
+        return 0
+
+    def lookup(self, kind: MediaKind, title: str, year: int | None) -> MediaInfo | None:
+        """A info de um filme/série pelo título (e ano); guarda na cache, com o poster."""
+        if not self.configured or not title.strip():
+            return None
+        key = self.cache_key(kind, title, year)
+        if (cached := self._read(key)) is not None:
+            return cached.info
+        info: MediaInfo | None = None
+        if tmdb_id := self._find(kind, title, year):
+            route = f"{TmdbPath.of(kind).value}/{tmdb_id}"
+            details = self._api(route, {"language": self._config.language})
+            fallback = ""
+            if not _str(details.get("overview")).strip() and self._config.language != "en-US":
+                fallback = _str(self._api(route, {"language": "en-US"}).get("overview"))
+            info = MediaInfo.from_tmdb(kind, details, fallback)
+            if info.poster and not self.poster_file(kind, info.tmdb_id).exists():
+                image = self._fetch_url(TMDB_IMAGES + info.poster)
+                if len(image) > TMDB_POSTER_MAX or not image.startswith((b"\xff\xd8", b"\x89PNG")):
+                    info = replace(info, poster="")
+                else:
+                    self._write(self.poster_file(kind, info.tmdb_id).name, image)
+        entry = {"at": self._clock(), "info": info.to_json() if info else None}
+        self._write(f"{key}.json", json.dumps(entry, ensure_ascii=False).encode())
+        return info
+
+
 # ---------- aplicação ----------
 
 
@@ -1412,6 +1645,7 @@ class App:
         self.qbit = Qbit(config.qbit)
         self.subtitles = OpenSubtitles(config.subtitles)
         self.subdl = SubDL(config.subtitles)
+        self.tmdb = Tmdb(config.tmdb)
         self.sync_jobs: dict[Path, SyncJob] = {}
         self.sync_lock = threading.Lock()
         # o portátil é fraco: um acerto de cada vez
@@ -1425,7 +1659,24 @@ class App:
                     services[service.name.lower()] = True
             except OSError:
                 services[service.name.lower()] = False
-        return {"services": services, "subtitles": self.config.subtitles.any_provider}
+        return {
+            "services": services,
+            "subtitles": self.config.subtitles.any_provider,
+            "tmdb": self.tmdb.configured,
+        }
+
+    def info(self, name: str, kind: MediaKind | None) -> MediaInfo | None:
+        """A info do TMDB para um nome de torrent, ficheiro ou pasta da biblioteca."""
+        guess = guess_video(name)
+        if kind is None:
+            kind = MediaKind.SERIES if guess.is_series else MediaKind.MOVIE
+        return self.tmdb.lookup(kind, guess.title, guess.year)
+
+    def poster(self, kind: MediaKind, tmdb_id: int) -> bytes:
+        path = self.tmdb.poster_file(kind, tmdb_id)
+        if tmdb_id <= 0 or not path.is_file():
+            raise AppError(HTTPStatus.NOT_FOUND, "sem poster")
+        return path.read_bytes()
 
     def torrent_target(self, torrent_hash: str, index: int) -> VideoTarget:
         torrent = self.qbit.torrent(torrent_hash)
@@ -1855,11 +2106,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _send(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+    def _send(self, status: HTTPStatus, body: bytes, content_type: str, cache: str = "no-store") -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
@@ -1987,6 +2238,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "folder": folder})
             case ("GET", "/api/library"):
                 self._json(asdict(app.library()))
+            case ("GET", "/api/info"):
+                kind = params.get("kind")
+                info = app.info(params.get("name", ""), MediaKind(kind) if kind else None)
+                self._json(info.to_json() if info else None)
+            case ("GET", "/api/poster"):
+                image = app.poster(MediaKind(params.get("kind", "")), int(params.get("id", "0")))
+                content_type = "image/png" if image.startswith(b"\x89PNG") else "image/jpeg"
+                self._send(HTTPStatus.OK, image, content_type, "private, max-age=604800")
             case _:
                 raise AppError(HTTPStatus.NOT_FOUND, "não existe")
 

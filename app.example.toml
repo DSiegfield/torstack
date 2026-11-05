@@ -22,6 +22,14 @@ languages = ["pt-pt", "pt-br", "en"]
 # downloads do dia). Chave grátis em subdl.com > conta > API key.
 api_key = ""
 
+[tmdb]
+# Capas, sinopses, notas e duração na biblioteca e nos resultados. Grátis:
+# themoviedb.org > conta > Definições > API. Serve a "API Key" (v3) ou o
+# "API Read Access Token" (v4, começa por eyJ). Sem chave, a app fica igual.
+api_key = ""
+# língua das sinopses (quando falta, usa a inglesa)
+language = "pt-PT"
+
 [library]
 # Quando um download acaba, move-o para Filmes/<Título (ano)> ou
 # Séries/<Série>/Temporada N. Só organiza o que a app viu a descarregar

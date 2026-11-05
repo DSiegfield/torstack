@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import tempfile
 import unittest
 import zipfile
@@ -478,3 +479,108 @@ class LibraryScan(unittest.TestCase):
             # a pasta abre-se, mas só dentro da biblioteca
             with self.assertRaises(AppError):
                 instance.open_library(str(root))
+
+
+MOVIE_DETAILS = {
+    "id": 693134,
+    "title": "Duna: Parte Dois",
+    "release_date": "2024-02-27",
+    "overview": "",
+    "vote_average": 8.234,
+    "vote_count": 6000,
+    "runtime": 167,
+    "genres": [{"id": 878, "name": "Ficção científica"}, {"id": 12, "name": "Aventura"}],
+    "poster_path": "/czembW0Rk1Ke7lCJGahbOhdCuhV.jpg",
+}
+JPEG = b"\xff\xd8\xff\xe0fake"
+
+
+class FakeTmdb:
+    """Responde aos URLs do TMDB e conta os pedidos."""
+
+    def __init__(self, search: list[dict[str, object]], poster: bytes = JPEG) -> None:
+        self.search = search
+        self.poster = poster
+        self.urls: list[str] = []
+
+    def __call__(self, url: str) -> bytes:
+        self.urls.append(url)
+        if url.startswith(app.TMDB_IMAGES):
+            return self.poster
+        if "/search/" in url:
+            # com o ano não encontra (o ano do release às vezes está errado), sem o ano encontra
+            return json.dumps({"results": [] if "year=" in url else self.search}).encode()
+        if "language=en-US" in url:
+            return json.dumps({**MOVIE_DETAILS, "overview": "Paul joins the Fremen."}).encode()
+        return json.dumps(MOVIE_DETAILS).encode()
+
+
+class TmdbLookup(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.cache = Path(self.dir.name)
+        self.now = 1_000_000.0
+
+    def tearDown(self) -> None:
+        self.dir.cleanup()
+
+    def tmdb(self, fake: FakeTmdb, key: str = "abc") -> app.Tmdb:
+        return app.Tmdb(app.TmdbConfig(api_key=key), self.cache, fake, lambda: self.now)
+
+    def test_from_tmdb_series(self) -> None:
+        info = app.MediaInfo.from_tmdb(
+            MediaKind.SERIES,
+            {
+                "id": 95396,
+                "name": "Severance",
+                "first_air_date": "2022-02-17",
+                "episode_run_time": [50],
+                "poster_path": "../../etc/passwd",
+            },
+        )
+        self.assertEqual((info.title, info.year, info.runtime), ("Severance", 2022, 50))
+        self.assertEqual(info.poster, "")  # caminho que não é do TMDB não passa
+        self.assertEqual(info.url, "https://www.themoviedb.org/tv/95396")
+        with self.assertRaises(AppError):
+            app.MediaInfo.from_tmdb(MediaKind.MOVIE, {"title": "sem id"})
+
+    def test_lookup_caches_info_and_poster(self) -> None:
+        fake = FakeTmdb([{"id": 693134}])
+        tmdb = self.tmdb(fake)
+        info = tmdb.lookup(MediaKind.MOVIE, "Dune Part Two", 2023)
+        assert info is not None
+        self.assertEqual(info.title, "Duna: Parte Dois")
+        self.assertEqual(info.overview, "Paul joins the Fremen.")  # sinopse em inglês quando falta a pt-PT
+        self.assertEqual(info.rating, 8.2)
+        self.assertEqual(info.genres, ["Ficção científica", "Aventura"])
+        self.assertEqual(tmdb.poster_file(MediaKind.MOVIE, 693134).read_bytes(), JPEG)
+        asked = len(fake.urls)
+        self.assertEqual(tmdb.lookup(MediaKind.MOVIE, "dune  part two", 2023), info)
+        self.assertEqual(len(fake.urls), asked)  # da cache
+        self.now += app.TMDB_FRESH + 1
+        tmdb.lookup(MediaKind.MOVIE, "Dune Part Two", 2023)
+        self.assertGreater(len(fake.urls), asked)  # passou da validade
+
+    def test_misses_are_cached_for_less_time(self) -> None:
+        fake = FakeTmdb([])
+        tmdb = self.tmdb(fake)
+        self.assertIsNone(tmdb.lookup(MediaKind.SERIES, "Nada Disto", None))
+        asked = len(fake.urls)
+        self.assertIsNone(tmdb.lookup(MediaKind.SERIES, "Nada Disto", None))
+        self.assertEqual(len(fake.urls), asked)
+        self.now += app.TMDB_MISS + 1
+        tmdb.lookup(MediaKind.SERIES, "Nada Disto", None)
+        self.assertGreater(len(fake.urls), asked)
+
+    def test_bad_poster_is_dropped(self) -> None:
+        tmdb = self.tmdb(FakeTmdb([{"id": 693134}], poster=b"<html>"))
+        info = tmdb.lookup(MediaKind.MOVIE, "Dune Part Two", None)
+        assert info is not None
+        self.assertEqual(info.poster, "")
+        self.assertFalse(tmdb.poster_file(MediaKind.MOVIE, 693134).exists())
+
+    def test_without_key_asks_nothing(self) -> None:
+        fake = FakeTmdb([{"id": 1}])
+        self.assertIsNone(self.tmdb(fake, key="").lookup(MediaKind.MOVIE, "Dune", None))
+        self.assertEqual(fake.urls, [])
+        self.assertEqual(list(self.cache.iterdir()), [])

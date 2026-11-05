@@ -88,6 +88,18 @@
   .episodes { display: grid; gap: 2px; margin-top: 6px; }
   .episode { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 3px 0; }
   .episode .name { flex: 1 1 260px; word-break: break-word; font-weight: 400; }
+  .card.media { display: flex; gap: 12px; align-items: flex-start; }
+  .card.media > .body { flex: 1; min-width: 0; }
+  .poster img { display: block; width: 76px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; background: var(--panel-2); }
+  .about { margin-top: 6px; font-size: 13px; }
+  .about .facts { color: var(--muted); font-size: 12px; }
+  .about .facts a { color: var(--accent); }
+  .about p { margin: 4px 0 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .about p.full { -webkit-line-clamp: unset; }
+  .info-box { display: flex; gap: 16px; align-items: flex-start; }
+  .info-box .poster img { width: 140px; }
+  .info-box .about p { -webkit-line-clamp: unset; font-size: 14px; }
+  td.actions { white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -186,6 +198,12 @@
   <p style="text-align:right;margin:14px 0 0"><button id="subs-close">Fechar</button></p>
 </dialog>
 
+<dialog id="info">
+  <h3 id="info-title">Info</h3>
+  <div id="info-body"></div>
+  <p style="text-align:right;margin:14px 0 0"><button id="info-close">Fechar</button></p>
+</dialog>
+
 <dialog id="play">
   <h3>Ver</h3>
   <p class="note" id="play-note"></p>
@@ -208,6 +226,7 @@ const STATES = {
   error: "erro", missingFiles: "ficheiros em falta", moving: "a mover", checkingResumeData: "a verificar",
 };
 let subsAvailable = false;
+let tmdbAvailable = false;
 let results = [];
 let sortKey = "seeders", sortDir = -1;
 const FILTER_TAGS = ["x265", "AV1", "HDR", "DV", "REMUX"];
@@ -253,6 +272,8 @@ async function refreshStatus() {
   try {
     const s = await api("/api/status");
     subsAvailable = s.subtitles;
+    if (s.tmdb && !tmdbAvailable) { tmdbAvailable = true; if (library) renderLibrary(); }
+    tmdbAvailable = s.tmdb;
     $("pills").innerHTML = Object.entries(s.services)
       .map(([k, up]) => `<span class="pill ${up ? "up" : "down"}">${SERVICE_NAMES[k] || k}</span>`).join("")
       + `<span class="pill ${s.subtitles ? "up" : "down"}" title="${s.subtitles ? "" : "Falta configurar ~/.config/torstack/app.toml"}">Legendas</span>`;
@@ -300,7 +321,7 @@ function renderResults() {
       <td class="num">${size(r.size)}</td>
       <td class="num"><span class="seed ${seedClass}">${r.seeders}</span> / ${r.peers}</td>
       <td class="num">${ago(r.published)}</td>
-      <td><button class="small" data-add="${results.indexOf(r)}">Download</button></td>
+      <td class="actions">${tmdbAvailable ? `<button class="small" data-info="${results.indexOf(r)}">Info</button> ` : ""}<button class="small" data-add="${results.indexOf(r)}">Download</button></td>
     </tr>`;
   }).join("");
   return sorted.length;
@@ -378,6 +399,8 @@ document.querySelector("#results-wrap thead").addEventListener("click", (event) 
 });
 
 $("results").addEventListener("click", async (event) => {
+  const infoButton = event.target.closest("button[data-info]");
+  if (infoButton) { showInfo(results[Number(infoButton.dataset.info)].title); return; }
   const button = event.target.closest("button[data-add]");
   if (!button) return;
   const r = results[Number(button.dataset.add)];
@@ -723,12 +746,12 @@ function renderLibrary() {
     ? `<div class="empty">${library.movies.length ? "Nada com esse nome." : "Ainda não há filmes na biblioteca."}</div>`
     : movies.map((m) => {
       const total = m.videos.reduce((sum, v) => sum + v.size, 0);
-      return `<div class="card"><div class="row">
+      return `<div class="card media"${mediaAttrs("movie", m.title)}><div class="body"><div class="row">
         <div class="name">${esc(m.title)}</div>
         <button class="small" data-lib="${libRef({kind: "play", videos: m.videos, name: m.title})}">Ver</button>
         <button class="small" data-lib="${libRef({kind: "open", path: m.folder})}">Abrir pasta</button>
         <button class="small" data-lib="${libRef({kind: "subs", videos: m.videos, name: m.title})}">Legendas</button>
-      </div><div class="meta">${size(total)}${m.videos.length > 1 ? ` · ${m.videos.length} vídeos` : ""} · ${subsNote(m.videos)} · ${dayOf(m.added)}</div></div>`;
+      </div><div class="meta">${size(total)}${m.videos.length > 1 ? ` · ${m.videos.length} vídeos` : ""} · ${subsNote(m.videos)} · ${dayOf(m.added)}</div><div class="about"></div></div></div>`;
     }).join("");
 
   const series = library.series.filter((s) => match(s.title) || s.seasons.some((x) => x.episodes.some((e) => match(e.name))));
@@ -745,14 +768,80 @@ function renderLibrary() {
           <button class="small" data-lib="${libRef({kind: "subs", videos: x.episodes, name: `${s.title} · ${seasonName(x.number)}`, selected: e.path})}">Legendas</button>
         </div>`).join("")}</div>
       </details>`).join("");
-      return `<div class="card"><div class="row">
+      return `<div class="card media"${mediaAttrs("series", s.title)}><div class="body"><div class="row">
         <div class="name">${esc(s.title)}</div>
         <button class="small" data-lib="${libRef({kind: "open", path: s.folder})}">Abrir pasta</button>
-      </div><div class="meta">${[plural(s.seasons.filter((x) => x.number).length, "temporada", "temporadas"), plural(episodes.length, "episódio", "episódios")].filter(Boolean).join(" · ")} · ${size(episodes.reduce((sum, v) => sum + v.size, 0))} · ${dayOf(s.added)}</div>${seasons}</div>`;
+      </div><div class="meta">${[plural(s.seasons.filter((x) => x.number).length, "temporada", "temporadas"), plural(episodes.length, "episódio", "episódios")].filter(Boolean).join(" · ")} · ${size(episodes.reduce((sum, v) => sum + v.size, 0))} · ${dayOf(s.added)}</div><div class="about"></div>${seasons}</div></div>`;
     }).join("");
   const count = library.movies.length + library.series.length;
   $("lib-note").textContent = count ? `${library.movies.length} filmes · ${library.series.length} séries` : "";
+  fillMedia();
 }
+
+// ---------- TMDB: capa, sinopse e nota (só com [tmdb] api_key) ----------
+const infoCache = new Map();  // "kind|nome" → Promise<info | null>
+const infoQueue = [];
+let infoRunning = 0;
+const INFO_PARALLEL = 4;
+
+function mediaAttrs(kind, name) {
+  return tmdbAvailable ? ` data-kind="${kind}" data-media="${esc(name)}"` : "";
+}
+function infoFor(name, kind = "") {
+  const key = `${kind}|${name}`;
+  if (!infoCache.has(key)) {
+    infoCache.set(key, new Promise((resolve) => { infoQueue.push({name, kind, resolve}); pumpInfo(); }));
+  }
+  return infoCache.get(key);
+}
+function pumpInfo() {
+  while (infoRunning < INFO_PARALLEL && infoQueue.length) {
+    const job = infoQueue.shift();
+    infoRunning++;
+    const query = new URLSearchParams({name: job.name, ...(job.kind ? {kind: job.kind} : {})});
+    api(`/api/info?${query}`)
+      .then(job.resolve, (error) => { infoCache.delete(`${job.kind}|${job.name}`); job.resolve(null); console.warn(error); })
+      .finally(() => { infoRunning--; pumpInfo(); });
+  }
+}
+function posterHtml(info) {
+  return info.poster ? `<div class="poster"><img alt="" loading="lazy" src="/api/poster?kind=${info.kind}&id=${info.tmdb_id}"></div>` : "";
+}
+function factsHtml(info) {
+  const facts = [
+    `${esc(info.title)}${info.year ? ` (${info.year})` : ""}`,
+    info.votes ? `★ ${info.rating.toFixed(1)}` : "",
+    info.runtime ? `${info.runtime} min` : "",
+    info.genres.map(esc).join(", "),
+    `<a href="${esc(info.url)}" target="_blank" rel="noopener noreferrer">TMDB</a>`,
+  ].filter(Boolean);
+  return `<div class="facts">${facts.join(" · ")}</div>${info.overview ? `<p>${esc(info.overview)}</p>` : ""}`;
+}
+function fillMedia() {
+  for (const card of document.querySelectorAll("#view-library .card[data-media]")) {
+    infoFor(card.dataset.media, card.dataset.kind).then((info) => {
+      if (!info || !card.isConnected || card.querySelector(".poster")) return;
+      card.insertAdjacentHTML("afterbegin", posterHtml(info));
+      card.querySelector(".about").innerHTML = factsHtml(info);
+    });
+  }
+}
+async function showInfo(name) {
+  $("info-title").textContent = name;
+  $("info-body").innerHTML = '<p class="note">A procurar no TMDB…</p>';
+  $("info").showModal();
+  const info = await infoFor(name);
+  if ($("info-title").textContent !== name) return;
+  $("info-body").innerHTML = info
+    ? `<div class="info-box">${posterHtml(info)}<div class="about">${factsHtml(info)}</div></div>`
+    : '<p class="note">Não encontrei isto no TMDB.</p>';
+}
+$("info-close").addEventListener("click", () => $("info").close());
+// a sinopse da biblioteca abre por inteiro ao clicar
+document.querySelector("#view-library").addEventListener("click", (event) => {
+  const text = event.target.closest(".about p");
+  if (text) text.classList.toggle("full");
+});
 
 function dayOf(seconds) {
   return seconds ? `adicionado ${new Date(seconds * 1000).toLocaleDateString("pt-PT")}` : "";
