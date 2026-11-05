@@ -396,3 +396,85 @@ class Helpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LibraryScan(unittest.TestCase):
+    def _touch(self, path: Path, size: int = 10) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * size)
+        return path
+
+    def test_groups_movies_and_series(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            movies, series = root / "Filmes", root / "Séries"
+            dune = self._touch(movies / "Dune (2021)" / "Dune (2021).mkv", 50)
+            self._touch(movies / "Dune (2021)" / "Dune (2021).pt-PT.srt")
+            self._touch(movies / "Dune (2021)" / "Dune (2021).en.srt.orig")
+            self._touch(movies / "Dune (2021)" / "Dune (2021).en.srt")
+            self._touch(movies / "Dune (2021)" / "sample.mkv")
+            self._touch(movies / "Alien (1979).mp4")
+            self._touch(movies / ".escondido" / "x.mkv")
+            self._touch(series / "Severance" / "Temporada 2" / "Severance - S02E01.mkv")
+            self._touch(series / "Severance" / "Temporada 1" / "Severance - S01E10.mkv")
+            self._touch(series / "Severance" / "Temporada 1" / "Severance - S01E02.mkv")
+            self._touch(series / "Frieren" / "Frieren - 03.mkv")
+            self._touch(series / "Frieren" / "Extras" / "Season 1" / "Making of.mkv")
+            library = app.scan_library(movies, series)
+
+        self.assertEqual([m.title for m in library.movies], ["Alien (1979)", "Dune (2021)"])
+        dune_entry = library.movies[1]
+        self.assertEqual([v.name for v in dune_entry.videos], ["Dune (2021).mkv"])
+        self.assertEqual(dune_entry.videos[0].path, str(dune))
+        self.assertEqual(dune_entry.videos[0].subtitles, ["Dune (2021).en.srt", "Dune (2021).pt-PT.srt"])
+        self.assertEqual(dune_entry.videos[0].synced, ["Dune (2021).en.srt"])
+        self.assertEqual(library.movies[0].folder, str(movies))
+
+        self.assertEqual([s.title for s in library.series], ["Frieren", "Severance"])
+        severance = library.series[1]
+        self.assertEqual([s.number for s in severance.seasons], [1, 2])
+        self.assertEqual([e.episode for e in severance.seasons[0].episodes], [2, 10])
+        frieren = library.series[0]
+        # a pasta "Season 1" dá temporada; sem número fica no fim (0)
+        self.assertEqual([s.number for s in frieren.seasons], [1, 0])
+        self.assertEqual(frieren.seasons[1].episodes[0].episode, 3)
+
+    def test_loose_series_files_group_by_title(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            series = Path(folder) / "Séries"
+            self._touch(series / "Show.S01E01.1080p.mkv")
+            self._touch(series / "Show.S01E02.1080p.mkv")
+            library = app.scan_library(Path(folder) / "Filmes", series)
+        self.assertEqual(len(library.series), 1)
+        self.assertEqual(library.series[0].title, "Show")
+        self.assertEqual(len(library.series[0].seasons[0].episodes), 2)
+
+    def test_library_target_stays_inside(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = app.Config(
+                qbit=app.QbitConfig(),
+                subtitles=app.SubtitlesConfig(),
+                library=LibraryConfig(movies=root / "Filmes", series=root / "Séries"),
+            )
+            instance = app.App(config)
+            video = self._touch(root / "Filmes" / "A" / "A.mkv")
+            outside = self._touch(root / "fora.mkv")
+            (root / "Filmes" / "link.mkv").symlink_to(outside)
+            self._touch(root / "Filmes" / "A" / "notas.txt")
+
+            self.assertTrue(instance.library_target(str(video)).complete)
+            for bad, status in [
+                (str(outside), 403),
+                (str(root / "Filmes" / "link.mkv"), 403),
+                (str(root / "Filmes" / ".." / "fora.mkv"), 403),
+                ("Filmes/A/A.mkv", 400),
+                (str(root / "Filmes" / "A" / "notas.txt"), 400),
+                (str(root / "Filmes" / "nada.mkv"), 404),
+            ]:
+                with self.subTest(bad=bad), self.assertRaises(AppError) as caught:
+                    instance.library_target(bad)
+                self.assertEqual(caught.exception.status, status)
+            # a pasta abre-se, mas só dentro da biblioteca
+            with self.assertRaises(AppError):
+                instance.open_library(str(root))

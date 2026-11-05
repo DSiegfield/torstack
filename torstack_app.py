@@ -682,6 +682,30 @@ class Video:
     synced: list[str]
 
 
+def subtitles_beside(video: Path) -> tuple[list[str], list[str]]:
+    """As legendas com o nome do vídeo e as que o acerto mudou (têm a original em .orig)."""
+    existing = (
+        sorted(p.name for p in video.parent.glob(f"{glob_escape(video.stem)}.*"))
+        if video.parent.exists()
+        else []
+    )
+    subtitles = [name for name in existing if Path(name).suffix in SUBTITLE_EXTENSIONS]
+    synced = [
+        name[: -len(ORIGINAL_SUFFIX)]
+        for name in existing
+        if name.endswith(ORIGINAL_SUFFIX) and (video.parent / name[: -len(ORIGINAL_SUFFIX)]).exists()
+    ]
+    return subtitles, synced
+
+
+@dataclass(frozen=True)
+class VideoTarget:
+    """Um vídeo de um torrent (pode estar a meio) ou da biblioteca (sempre inteiro)."""
+
+    path: Path
+    complete: bool
+
+
 @dataclass(frozen=True)
 class Subtitle:
     provider: SubtitleProvider
@@ -1242,6 +1266,143 @@ def prune_empty(folder: Path, stop: Path) -> None:
         folder.rmdir()
 
 
+@dataclass(frozen=True)
+class LibraryVideo:
+    path: str
+    name: str
+    size: int
+    episode: int | None
+    subtitles: list[str]
+    synced: list[str]
+
+
+@dataclass(frozen=True)
+class LibraryMovie:
+    title: str
+    folder: str
+    added: float
+    videos: list[LibraryVideo]
+
+
+@dataclass(frozen=True)
+class LibrarySeason:
+    number: int  # 0 = episódios sem temporada (anime com número absoluto)
+    episodes: list[LibraryVideo]
+
+
+@dataclass(frozen=True)
+class LibrarySeries:
+    title: str
+    folder: str
+    added: float
+    seasons: list[LibrarySeason]
+
+
+@dataclass(frozen=True)
+class Library:
+    movies: list[LibraryMovie]
+    series: list[LibrarySeries]
+
+
+def _library_videos(root: Path) -> list[Path]:
+    """Os vídeos debaixo de uma pasta, sem escondidos, samples nem symlinks para fora."""
+    if not root.is_dir():
+        return []
+    resolved_root = root.resolve()
+    found: list[Path] = []
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts) or _SAMPLE.search(path.stem):
+            continue
+        if not _is_video(path.name) or not path.is_file():
+            continue
+        if not path.resolve().is_relative_to(resolved_root):
+            continue
+        found.append(path)
+    return found
+
+
+def _library_video(path: Path) -> LibraryVideo:
+    subtitles, synced = subtitles_beside(path)
+    return LibraryVideo(
+        path=str(path),
+        name=path.name,
+        size=path.stat().st_size,
+        episode=guess_video(path.name).episode,
+        subtitles=subtitles,
+        synced=synced,
+    )
+
+
+def _added(paths: list[Path]) -> float:
+    return max((path.stat().st_mtime for path in paths), default=0.0)
+
+
+def _season_of(path: Path, series_folder: Path) -> int:
+    if (season := guess_video(path.name).season) is not None:
+        return season
+    for part in path.relative_to(series_folder).parts[:-1]:
+        if match := _SEASON.search(part):
+            return int(match.group(1) or match.group(2))
+    return 0
+
+
+def scan_library(movies: Path, series: Path) -> Library:
+    """Lê as pastas da biblioteca: cada pasta de Filmes é um filme, cada pasta de Séries uma série."""
+    by_movie: dict[Path, list[Path]] = {}
+    for path in _library_videos(movies):
+        relative = path.relative_to(movies)
+        key = movies / relative.parts[0] if len(relative.parts) > 1 else path
+        by_movie.setdefault(key, []).append(path)
+    movie_list = [
+        LibraryMovie(
+            title=key.name if key.is_dir() else key.stem,
+            folder=str(key if key.is_dir() else key.parent),
+            added=_added(paths),
+            videos=[_library_video(path) for path in sorted(paths, key=lambda p: -p.stat().st_size)],
+        )
+        for key, paths in by_movie.items()
+    ]
+
+    by_series: dict[str, tuple[Path, list[Path]]] = {}
+    for path in _library_videos(series):
+        relative = path.relative_to(series)
+        if len(relative.parts) > 1:
+            folder = series / relative.parts[0]
+            title = folder.name
+        else:
+            folder = series
+            title = guess_video(path.name).title
+        by_series.setdefault(title, (folder, []))[1].append(path)
+    series_list: list[LibrarySeries] = []
+    for title, (folder, paths) in by_series.items():
+        seasons: dict[int, list[Path]] = {}
+        for path in paths:
+            seasons.setdefault(_season_of(path, folder), []).append(path)
+        series_list.append(
+            LibrarySeries(
+                title=title,
+                folder=str(folder),
+                added=_added(paths),
+                seasons=[
+                    LibrarySeason(
+                        number=number,
+                        episodes=sorted(
+                            (_library_video(path) for path in episodes),
+                            key=lambda v: (v.episode is None, v.episode or 0, v.name.casefold()),
+                        ),
+                    )
+                    # a temporada 0 (sem número) fica no fim
+                    for number, episodes in sorted(seasons.items(), key=lambda item: (item[0] == 0, item[0]))
+                ],
+            )
+        )
+    return Library(
+        movies=sorted(movie_list, key=lambda m: m.title.casefold()),
+        series=sorted(series_list, key=lambda s: s.title.casefold()),
+    )
+
+
 # ---------- aplicação ----------
 
 
@@ -1266,15 +1427,38 @@ class App:
                 services[service.name.lower()] = False
         return {"services": services, "subtitles": self.config.subtitles.any_provider}
 
-    def _video_path(self, torrent_hash: str, index: int) -> tuple[Path, TorrentFile]:
+    def torrent_target(self, torrent_hash: str, index: int) -> VideoTarget:
         torrent = self.qbit.torrent(torrent_hash)
         for item in self.qbit.files(torrent_hash):
             if item.index == index:
                 path = (Path(torrent.save_path) / item.name).resolve()
                 if not path.is_relative_to(Path(torrent.save_path).resolve()):
                     raise AppError(HTTPStatus.BAD_REQUEST, "caminho fora da pasta do torrent")
-                return path, item
+                return VideoTarget(path=path, complete=item.progress >= 1.0 and path.exists())
         raise AppError(HTTPStatus.NOT_FOUND, "ficheiro não encontrado no torrent")
+
+    def _in_library(self, raw: str) -> Path:
+        """Um caminho dentro das pastas da biblioteca (nunca fora, nem por symlink nem por ..)."""
+        path = Path(raw)
+        if not path.is_absolute():
+            raise AppError(HTTPStatus.BAD_REQUEST, "caminho inválido")
+        resolved = path.resolve()
+        roots = (self.config.library.movies.resolve(), self.config.library.series.resolve())
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise AppError(HTTPStatus.FORBIDDEN, "caminho fora da biblioteca")
+        if not resolved.exists():
+            raise AppError(HTTPStatus.NOT_FOUND, "já não existe")
+        return resolved
+
+    def library_target(self, raw: str) -> VideoTarget:
+        path = self._in_library(raw)
+        if not path.is_file() or not _is_video(path.name):
+            raise AppError(HTTPStatus.BAD_REQUEST, "não é um vídeo")
+        return VideoTarget(path=path, complete=True)
+
+    def library(self) -> Library:
+        library = self.config.library
+        return scan_library(library.movies, library.series)
 
     def videos(self, torrent_hash: str) -> list[Video]:
         torrent = self.qbit.torrent(torrent_hash)
@@ -1282,12 +1466,7 @@ class App:
         for item in self.qbit.files(torrent_hash):
             if Path(item.name).suffix.lower() not in VIDEO_EXTENSIONS:
                 continue
-            path = Path(torrent.save_path) / item.name
-            existing = (
-                sorted(p.name for p in path.parent.glob(f"{glob_escape(path.stem)}.*"))
-                if path.parent.exists()
-                else []
-            )
+            subtitles, synced = subtitles_beside(Path(torrent.save_path) / item.name)
             videos.append(
                 Video(
                     index=item.index,
@@ -1295,22 +1474,17 @@ class App:
                     size=item.size,
                     complete=item.progress >= 1.0,
                     guess=guess_video(Path(item.name).name),
-                    subtitles=[name for name in existing if Path(name).suffix in SUBTITLE_EXTENSIONS],
-                    synced=[
-                        name[: -len(ORIGINAL_SUFFIX)]
-                        for name in existing
-                        if name.endswith(ORIGINAL_SUFFIX)
-                        and (path.parent / name[: -len(ORIGINAL_SUFFIX)]).exists()
-                    ],
+                    subtitles=subtitles,
+                    synced=synced,
                 )
             )
         videos.sort(key=lambda video: video.name)
         return videos
 
-    def find_subtitles(self, torrent_hash: str, index: int) -> dict[str, Any]:
-        path, item = self._video_path(torrent_hash, index)
+    def find_subtitles(self, target: VideoTarget) -> dict[str, Any]:
+        path = target.path
         file_hash: str | None = None
-        if item.progress >= 1.0 and path.exists():
+        if target.complete:
             try:
                 file_hash = movie_hash(path)
             except (OSError, ValueError):
@@ -1349,9 +1523,9 @@ class App:
         }
 
     def save_subtitle(
-        self, torrent_hash: str, index: int, provider: SubtitleProvider, file_id: str, language: str
+        self, target: VideoTarget, provider: SubtitleProvider, file_id: str, language: str
     ) -> SavedSubtitle:
-        path, _ = self._video_path(torrent_hash, index)
+        path = target.path
         if not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?", language.lower()):
             raise AppError(HTTPStatus.BAD_REQUEST, "língua inválida")
         match provider:
@@ -1367,19 +1541,18 @@ class App:
         destination.write_bytes(body)
         return SavedSubtitle(path=str(destination), remaining=remaining)
 
-    def embedded(self, torrent_hash: str, index: int) -> list[EmbeddedTrack]:
-        video, item = self._video_path(torrent_hash, index)
-        if item.progress < 1.0 or not video.exists():
+    def embedded(self, target: VideoTarget) -> list[EmbeddedTrack]:
+        if not target.complete:
             raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
-        return embedded_tracks(video)
+        return embedded_tracks(target.path)
 
-    def extract(self, torrent_hash: str, index: int, stream: int) -> Path:
+    def extract(self, target: VideoTarget, stream: int) -> Path:
         """Grava uma faixa de legendas do vídeo ao lado dele. Não gasta chamadas à API."""
-        tracks = {track.stream: track for track in self.embedded(torrent_hash, index)}
+        tracks = {track.stream: track for track in self.embedded(target)}
         track = tracks.get(stream)
         if track is None:
             raise AppError(HTTPStatus.NOT_FOUND, "essa faixa não existe no vídeo")
-        video, _ = self._video_path(torrent_hash, index)
+        video = target.path
         destination = extracted_name(video, track)
         # o portátil é fraco: não extrai enquanto acerta uma legenda
         if not self.sync_slot.acquire(blocking=False):
@@ -1403,10 +1576,10 @@ class App:
             raise AppError(HTTPStatus.BAD_REQUEST, f"o ffsubsync não acerta legendas {subtitle.suffix}")
         return subtitle
 
-    def sync_subtitle(self, torrent_hash: str, index: int, name: str) -> SyncJob:
+    def sync_subtitle(self, target: VideoTarget, name: str) -> SyncJob:
         """Acerta a legenda ao áudio do vídeo (ffsubsync) em segundo plano; a original fica em .orig."""
-        video, item = self._video_path(torrent_hash, index)
-        if item.progress < 1.0 or not video.exists():
+        video = target.path
+        if not target.complete:
             raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
         subtitle = self._subtitle_beside(video, name)
         program = ffsubsync_path()
@@ -1460,8 +1633,8 @@ class App:
             print(f"legenda acertada: {subtitle.name} ({summary})", flush=True)
             self._set_sync(subtitle, SyncState.DONE, summary)
 
-    def sync_jobs_for(self, torrent_hash: str, index: int) -> list[SyncJob]:
-        video, _ = self._video_path(torrent_hash, index)
+    def sync_jobs_for(self, target: VideoTarget) -> list[SyncJob]:
+        video = target.path
         with self.sync_lock:
             return [
                 job
@@ -1566,12 +1739,18 @@ class App:
         video = found
         if not video.complete:
             raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
-        path, _ = self._video_path(torrent_hash, video.index)
+        return self.play_target(self.torrent_target(torrent_hash, video.index))
+
+    def play_target(self, target: VideoTarget) -> str:
+        if shutil.which("mpv") is None:
+            raise AppError(HTTPStatus.NOT_FOUND, "o mpv não está instalado")
+        if not target.complete:
+            raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
         argv = ["mpv", "--force-window=immediate"]
-        if subtitle := self.preferred_subtitle(path):
+        if subtitle := self.preferred_subtitle(target.path):
             argv.append(f"--sub-file={subtitle}")
-        launch([*argv, "--", str(path)])
-        return path.name
+        launch([*argv, "--", str(target.path)])
+        return target.path.name
 
     def preferred_subtitle(self, video: Path) -> Path | None:
         """A legenda ao lado do vídeo na ordem das línguas (Filme.pt-pt.srt antes de Filme.en.srt)."""
@@ -1594,6 +1773,12 @@ class App:
         folder = content if content.is_dir() else content.parent
         if not folder.is_dir():
             raise AppError(HTTPStatus.NOT_FOUND, "a pasta ainda não existe")
+        launch(["xdg-open", str(folder)])
+        return str(folder)
+
+    def open_library(self, raw: str) -> str:
+        path = self._in_library(raw)
+        folder = path if path.is_dir() else path.parent
         launch(["xdg-open", str(folder)])
         return str(folder)
 
@@ -1720,6 +1905,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, json.JSONDecodeError) as error:
             self._json({"error": f"pedido inválido: {error}"}, HTTPStatus.BAD_REQUEST)
 
+    def _target(self, values: dict[str, Any]) -> VideoTarget:
+        """O vídeo de um pedido: da biblioteca ({path}) ou de um torrent ({hash, index})."""
+        if "path" in values:
+            return self.app.library_target(_str(values["path"]))
+        index = values.get("index")
+        return self.app.torrent_target(
+            _str(values.get("hash")), int(index) if isinstance(index, str) else _int(index)
+        )
+
     def _route(self, path: str, params: dict[str, str]) -> None:
         app = self.app
         match (self.command, path):
@@ -1750,7 +1944,7 @@ class Handler(BaseHTTPRequestHandler):
             case ("GET", "/api/videos"):
                 self._json([asdict(video) for video in app.videos(params["hash"])])
             case ("GET", "/api/subtitles"):
-                self._json(app.find_subtitles(params["hash"], int(params["index"])))
+                self._json(app.find_subtitles(self._target(dict(params))))
             case ("POST", "/api/subtitles"):
                 body = self._body()
                 try:
@@ -1758,36 +1952,41 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as error:
                     raise AppError(HTTPStatus.BAD_REQUEST, "fonte de legendas inválida") from error
                 saved = app.save_subtitle(
-                    _str(body.get("hash")),
-                    _int(body.get("index")),
+                    self._target(body),
                     provider,
                     str(body.get("file_id", "")),
                     _str(body.get("language")),
                 )
                 self._json(asdict(saved))
             case ("GET", "/api/embedded"):
-                self._json([asdict(track) for track in app.embedded(params["hash"], int(params["index"]))])
+                self._json([asdict(track) for track in app.embedded(self._target(dict(params)))])
             case ("POST", "/api/embedded"):
                 body = self._body()
-                saved_path = app.extract(
-                    _str(body.get("hash")), _int(body.get("index")), _int(body.get("stream"))
-                )
+                saved_path = app.extract(self._target(body), _int(body.get("stream")))
                 self._json({"ok": True, "name": saved_path.name})
             case ("POST", "/api/subsync"):
                 body = self._body()
-                job = app.sync_subtitle(
-                    _str(body.get("hash")), _int(body.get("index")), _str(body.get("subtitle"))
-                )
+                job = app.sync_subtitle(self._target(body), _str(body.get("subtitle")))
                 self._json(asdict(job))
             case ("GET", "/api/subsync"):
-                self._json([asdict(job) for job in app.sync_jobs_for(params["hash"], int(params["index"]))])
+                self._json([asdict(job) for job in app.sync_jobs_for(self._target(dict(params)))])
             case ("POST", "/api/play"):
                 body = self._body()
-                index = body.get("index")
-                name = app.play(_str(body.get("hash")), None if index is None else _int(index))
+                if "path" in body:
+                    name = app.play_target(app.library_target(_str(body["path"])))
+                else:
+                    index = body.get("index")
+                    name = app.play(_str(body.get("hash")), None if index is None else _int(index))
                 self._json({"ok": True, "name": name})
             case ("POST", "/api/open"):
-                self._json({"ok": True, "folder": app.open_folder(_str(self._body().get("hash")))})
+                body = self._body()
+                if "path" in body:
+                    folder = app.open_library(_str(body["path"]))
+                else:
+                    folder = app.open_folder(_str(body.get("hash")))
+                self._json({"ok": True, "folder": folder})
+            case ("GET", "/api/library"):
+                self._json(asdict(app.library()))
             case _:
                 raise AppError(HTTPStatus.NOT_FOUND, "não existe")
 

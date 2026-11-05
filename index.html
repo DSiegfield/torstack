@@ -79,6 +79,15 @@
     border: 1px solid var(--line); padding: 10px 16px; border-radius: var(--radius); display: none; max-width: calc(100vw - 32px); }
   #toast.bad { border-color: var(--bad); }
   .empty { color: var(--muted); padding: 16px; text-align: center; }
+  nav.tabs { display: flex; gap: 6px; margin-left: auto; }
+  nav.tabs button[aria-current=page] { background: var(--accent); color: #0d1017; border-color: var(--accent); font-weight: 600; }
+  .lib-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 4px; }
+  .lib-tools input { flex: 1 1 260px; }
+  details.season { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
+  details.season summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  .episodes { display: grid; gap: 2px; margin-top: 6px; }
+  .episode { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 3px 0; }
+  .episode .name { flex: 1 1 260px; word-break: break-word; font-weight: 400; }
 </style>
 </head>
 <body>
@@ -86,7 +95,13 @@
   <header>
     <h1>Torstack</h1>
     <div class="pills" id="pills"></div>
+    <nav class="tabs" aria-label="Vistas">
+      <button type="button" data-view="downloads" aria-current="page">Pesquisa e downloads</button>
+      <button type="button" data-view="library">Biblioteca</button>
+    </nav>
   </header>
+
+  <section id="view-downloads">
 
   <form class="search" id="search-form">
     <input type="search" id="q" placeholder="Pesquisar torrents…" autofocus autocomplete="off">
@@ -129,6 +144,19 @@
 
   <h2>Downloads</h2>
   <div class="cards" id="torrents"><div class="empty">A carregar…</div></div>
+  </section>
+
+  <section id="view-library" hidden>
+    <div class="lib-tools">
+      <input type="search" id="lib-filter" placeholder="Filtrar a biblioteca…" autocomplete="off" aria-label="Filtrar a biblioteca">
+      <button type="button" id="lib-refresh">Atualizar</button>
+    </div>
+    <p class="note" id="lib-note"></p>
+    <h2>Filmes</h2>
+    <div class="cards" id="lib-movies"><div class="empty">A carregar…</div></div>
+    <h2>Séries</h2>
+    <div class="cards" id="lib-series"><div class="empty">A carregar…</div></div>
+  </section>
 </main>
 
 <dialog id="subs">
@@ -413,10 +441,19 @@ $("torrents").addEventListener("click", async (event) => {
 
 // ---------- ver ----------
 let playHash = "";
+let playTargets = [];
 
 async function startPlay(index) {
   try {
     const r = await api("/api/play", index === undefined ? {hash: playHash} : {hash: playHash, index});
+    toast(`A abrir no mpv: ${r.name}`);
+    $("play").close();
+  } catch (error) { toast(error.message, true); }
+}
+
+async function playPath(path) {
+  try {
+    const r = await api("/api/play", {path});
     toast(`A abrir no mpv: ${r.name}`);
     $("play").close();
   } catch (error) { toast(error.message, true); }
@@ -442,11 +479,14 @@ async function choosePlay(hash, name) {
 $("play-list").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-index]");
   if (button) startPlay(Number(button.dataset.index));
+  const lib = event.target.closest("button[data-target]");
+  if (lib) playPath(playTargets[Number(lib.dataset.target)].path);
 });
 $("play-close").addEventListener("click", () => $("play").close());
 
 // ---------- legendas ----------
-let subsHash = "";
+// O diálogo serve um torrent ({hash}) ou vídeos da biblioteca ({paths}); cada vídeo leva o seu alvo da API.
+let subsSource = {hash: ""};
 let subsList = [];
 let subsVideos = [];
 let syncJobs = {};
@@ -454,8 +494,9 @@ let syncTimer = 0;
 const SYNC_LABEL = {queued: "à espera", running: "a acertar…", done: "acertada", failed: "falhou"};
 
 function currentVideo() {
-  return subsVideos.find((v) => String(v.index) === $("subs-video").value);
+  return subsVideos.find((v) => v.key === $("subs-video").value);
 }
+const query = (target) => new URLSearchParams(target).toString();
 
 function renderHave() {
   const video = currentVideo();
@@ -485,7 +526,7 @@ async function refreshSync() {
   const video = currentVideo();
   if (!video || !$("subs").open) return;
   try {
-    const jobs = await api(`/api/subsync?hash=${subsHash}&index=${video.index}`);
+    const jobs = await api(`/api/subsync?${query(video.target)}`);
     const before = syncJobs;
     syncJobs = Object.fromEntries(jobs.map((j) => [j.subtitle, j]));
     for (const job of jobs) {
@@ -518,13 +559,20 @@ async function loadInside() {
   const video = currentVideo();
   if (!video || !video.complete) return;
   try {
-    insideTracks = await api(`/api/embedded?hash=${subsHash}&index=${video.index}`);
+    insideTracks = await api(`/api/embedded?${query(video.target)}`);
   } catch (error) { insideTracks = []; }
   if (currentVideo() === video) renderInside();
 }
 
 async function loadVideos() {
-  subsVideos = await api(`/api/videos?hash=${subsHash}`);
+  if (subsSource.hash) {
+    const videos = await api(`/api/videos?hash=${subsSource.hash}`);
+    subsVideos = videos.map((v) => ({...v, key: String(v.index), target: {hash: subsSource.hash, index: v.index}}));
+  } else {
+    const byPath = new Map(libraryVideos(await loadLibrary()).map((v) => [v.path, v]));
+    subsVideos = subsSource.paths.filter((path) => byPath.has(path))
+      .map((path) => ({...byPath.get(path), complete: true, key: path, target: {path}}));
+  }
   syncJobs = {};
   renderHave();
   refreshSync();
@@ -532,7 +580,11 @@ async function loadVideos() {
 }
 
 async function openSubtitles(hash, name) {
-  subsHash = hash;
+  openSubtitlesFor({hash}, name);
+}
+
+async function openSubtitlesFor(source, name, selected) {
+  subsSource = source;
   $("subs-wrap").hidden = true; $("subs-list").innerHTML = "";
   $("subs-note").className = "note";
   $("subs-note").textContent = subsAvailable ? "" : "Para procurar legendas na net falta uma chave (OpenSubtitles ou SubDL) em ~/.config/torstack/app.toml.";
@@ -543,14 +595,17 @@ async function openSubtitles(hash, name) {
   try {
     const videos = await loadVideos();
     if (videos.length === 0) {
-      $("subs-video-note").textContent = "Este torrent não tem vídeos (ou ainda não tem a lista de ficheiros).";
+      $("subs-video-note").textContent = source.hash
+        ? "Este torrent não tem vídeos (ou ainda não tem a lista de ficheiros)."
+        : "Este vídeo já não está na biblioteca.";
       $("subs-search").disabled = true; return;
     }
     $("subs-video").innerHTML = videos.map((v) => {
       const label = v.name.split("/").pop();
       const extra = (v.complete ? "" : " (incompleto)") + (v.subtitles.length ? ` · já tem: ${v.subtitles.map((s) => s.split(".").slice(-2).join(".")).join(", ")}` : "");
-      return `<option value="${v.index}">${esc(label + extra)}</option>`;
+      return `<option value="${esc(v.key)}">${esc(label + extra)}</option>`;
     }).join("");
+    if (selected) $("subs-video").value = selected;
     renderHave(); refreshSync(); loadInside();
     if (subsAvailable && videos.length === 1) searchSubtitles();
   } catch (error) { $("subs-note").className = "note bad"; $("subs-note").textContent = error.message; }
@@ -561,7 +616,7 @@ async function searchSubtitles() {
   note.className = "note"; note.textContent = "A procurar…";
   $("subs-wrap").hidden = true;
   try {
-    const data = await api(`/api/subtitles?hash=${subsHash}&index=${$("subs-video").value}`);
+    const data = await api(`/api/subtitles?${query(currentVideo().target)}`);
     subsList = data.subtitles;
     const g = data.guess;
     const what = g.title + (g.season != null ? ` · T${g.season} E${g.episode}` : g.year ? ` (${g.year})` : "");
@@ -597,7 +652,7 @@ $("subs-inside-list").addEventListener("click", async (event) => {
   if (!button) return;
   button.disabled = true; button.textContent = "A extrair…";
   try {
-    const saved = await api("/api/embedded", {hash: subsHash, index: Number($("subs-video").value), stream: Number(button.dataset.extract)});
+    const saved = await api("/api/embedded", {...currentVideo().target, stream: Number(button.dataset.extract)});
     toast(`Legenda extraída: ${saved.name}`);
     const keep = $("subs-video").value;
     await loadVideos();
@@ -611,7 +666,7 @@ $("subs-have-list").addEventListener("click", async (event) => {
   if (!button) return;
   button.disabled = true;
   try {
-    const job = await api("/api/subsync", {hash: subsHash, index: Number($("subs-video").value), subtitle: button.dataset.sync});
+    const job = await api("/api/subsync", {...currentVideo().target, subtitle: button.dataset.sync});
     syncJobs[job.subtitle] = job;
     renderHave();
     syncTimer = setTimeout(refreshSync, 1500);
@@ -624,7 +679,7 @@ $("subs-list").addEventListener("click", async (event) => {
   const s = subsList[Number(button.dataset.sub)];
   button.disabled = true;
   try {
-    const saved = await api("/api/subtitles", {hash: subsHash, index: Number($("subs-video").value), provider: s.provider, file_id: s.file_id, language: s.language});
+    const saved = await api("/api/subtitles", {...currentVideo().target, provider: s.provider, file_id: s.file_id, language: s.language});
     button.textContent = "Guardada";
     const hint = s.hash_match ? "" : " · se vier fora de tempo, usa “Acertar ao áudio” em cima";
     const left = saved.remaining >= 0 ? ` · restam ${saved.remaining} downloads hoje` : "";
@@ -639,6 +694,115 @@ $("subs-list").addEventListener("click", async (event) => {
     toast(error.message + (error.status === 429 ? other : ""), true);
   }
 });
+
+// ---------- biblioteca ----------
+let library = {movies: [], series: []};
+let libItems = [];  // o que os botões da biblioteca apontam (data-lib = índice)
+
+async function loadLibrary() {
+  library = await api("/api/library");
+  return library;
+}
+function libraryVideos(lib) {
+  return [...lib.movies.flatMap((m) => m.videos), ...lib.series.flatMap((s) => s.seasons.flatMap((x) => x.episodes))];
+}
+function libRef(item) { libItems.push(item); return libItems.length - 1; }
+function subsNote(videos) {
+  const n = videos.filter((v) => v.subtitles.length).length;
+  return n === 0 ? "sem legendas" : n === videos.length ? "com legendas" : `${n} de ${videos.length} com legendas`;
+}
+function plural(n, one, many) { return n === 0 ? "" : `${n} ${n === 1 ? one : many}`; }
+function seasonName(number) { return number === 0 ? "Episódios" : `Temporada ${number}`; }
+
+function renderLibrary() {
+  const words = $("lib-filter").value.trim().toLocaleLowerCase("pt").split(/\s+/).filter(Boolean);
+  const match = (text) => words.every((w) => text.toLocaleLowerCase("pt").includes(w));
+  libItems = [];
+  const movies = library.movies.filter((m) => match(m.title));
+  $("lib-movies").innerHTML = movies.length === 0
+    ? `<div class="empty">${library.movies.length ? "Nada com esse nome." : "Ainda não há filmes na biblioteca."}</div>`
+    : movies.map((m) => {
+      const total = m.videos.reduce((sum, v) => sum + v.size, 0);
+      return `<div class="card"><div class="row">
+        <div class="name">${esc(m.title)}</div>
+        <button class="small" data-lib="${libRef({kind: "play", videos: m.videos, name: m.title})}">Ver</button>
+        <button class="small" data-lib="${libRef({kind: "open", path: m.folder})}">Abrir pasta</button>
+        <button class="small" data-lib="${libRef({kind: "subs", videos: m.videos, name: m.title})}">Legendas</button>
+      </div><div class="meta">${size(total)}${m.videos.length > 1 ? ` · ${m.videos.length} vídeos` : ""} · ${subsNote(m.videos)} · ${dayOf(m.added)}</div></div>`;
+    }).join("");
+
+  const series = library.series.filter((s) => match(s.title) || s.seasons.some((x) => x.episodes.some((e) => match(e.name))));
+  $("lib-series").innerHTML = series.length === 0
+    ? `<div class="empty">${library.series.length ? "Nada com esse nome." : "Ainda não há séries na biblioteca."}</div>`
+    : series.map((s) => {
+      const episodes = s.seasons.flatMap((x) => x.episodes);
+      const seasons = s.seasons.map((x) => `<details class="season"${s.seasons.length === 1 || words.length ? " open" : ""}>
+        <summary>${seasonName(x.number)} · ${plural(x.episodes.length, "episódio", "episódios")} · ${subsNote(x.episodes)}</summary>
+        <div class="episodes">${x.episodes.map((e) => `<div class="episode">
+          <div class="name">${e.episode != null ? `<span class="lang">E${String(e.episode).padStart(2, "0")}</span> ` : ""}${esc(e.name)}${e.subtitles.length ? '<span class="badges"><span class="badge">legenda</span></span>' : ""}</div>
+          <span class="meta">${size(e.size)}</span>
+          <button class="small" data-lib="${libRef({kind: "play", videos: [e], name: e.name})}">Ver</button>
+          <button class="small" data-lib="${libRef({kind: "subs", videos: x.episodes, name: `${s.title} · ${seasonName(x.number)}`, selected: e.path})}">Legendas</button>
+        </div>`).join("")}</div>
+      </details>`).join("");
+      return `<div class="card"><div class="row">
+        <div class="name">${esc(s.title)}</div>
+        <button class="small" data-lib="${libRef({kind: "open", path: s.folder})}">Abrir pasta</button>
+      </div><div class="meta">${[plural(s.seasons.filter((x) => x.number).length, "temporada", "temporadas"), plural(episodes.length, "episódio", "episódios")].filter(Boolean).join(" · ")} · ${size(episodes.reduce((sum, v) => sum + v.size, 0))} · ${dayOf(s.added)}</div>${seasons}</div>`;
+    }).join("");
+  const count = library.movies.length + library.series.length;
+  $("lib-note").textContent = count ? `${library.movies.length} filmes · ${library.series.length} séries` : "";
+}
+
+function dayOf(seconds) {
+  return seconds ? `adicionado ${new Date(seconds * 1000).toLocaleDateString("pt-PT")}` : "";
+}
+
+async function refreshLibrary() {
+  try { await loadLibrary(); renderLibrary(); }
+  catch (error) { $("lib-note").className = "note bad"; $("lib-note").textContent = error.message; return; }
+  $("lib-note").className = "note";
+}
+
+$("lib-filter").addEventListener("input", renderLibrary);
+$("lib-refresh").addEventListener("click", refreshLibrary);
+document.querySelector("#view-library").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-lib]");
+  if (!button) return;
+  const item = libItems[Number(button.dataset.lib)];
+  if (item.kind === "open") {
+    try { const r = await api("/api/open", {path: item.path}); toast(`A abrir ${r.folder}`); }
+    catch (error) { toast(error.message, true); }
+  } else if (item.kind === "subs") {
+    openSubtitlesFor({paths: item.videos.map((v) => v.path)}, item.name, item.selected);
+  } else if (item.videos.length === 1) {
+    playPath(item.videos[0].path);
+  } else {
+    playTargets = item.videos;
+    $("play-note").textContent = item.name;
+    $("play-list").innerHTML = item.videos.map((v, i) =>
+      `<button data-target="${i}">${esc(v.name + " · " + size(v.size) + (v.subtitles.length ? " · com legenda" : ""))}</button>`).join("");
+    $("play").showModal();
+  }
+});
+// a lista muda ao guardar/acertar legendas: ao fechar o diálogo volta a ler a biblioteca
+$("subs").addEventListener("close", () => { if (!subsSource.hash) refreshLibrary(); });
+
+function showView(view) {
+  for (const button of document.querySelectorAll("nav.tabs button")) {
+    button.setAttribute("aria-current", button.dataset.view === view ? "page" : "false");
+  }
+  $("view-downloads").hidden = view !== "downloads";
+  $("view-library").hidden = view !== "library";
+  if (view === "library") refreshLibrary();
+}
+document.querySelector("nav.tabs").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-view]");
+  if (!button) return;
+  history.replaceState(null, "", button.dataset.view === "library" ? "#biblioteca" : "#");
+  showView(button.dataset.view);
+});
+showView(location.hash === "#biblioteca" ? "library" : "downloads");
 
 refreshStatus();
 refreshTorrents();
