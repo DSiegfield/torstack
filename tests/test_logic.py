@@ -1,0 +1,398 @@
+"""Testes da lógica pura (sem rede, sem qBittorrent): `python3 -m unittest`."""
+
+from __future__ import annotations
+
+import base64
+import io
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import torstack_app as app
+from torstack_app import (
+    AppError,
+    EmbeddedTrack,
+    LibraryConfig,
+    MediaKind,
+    NotPlaced,
+    ReleaseTag,
+    Resolution,
+    SearchResult,
+    Subtitle,
+    SubtitleProvider,
+    TorrentFile,
+    VideoGuess,
+)
+
+GB = 1024**3
+
+
+def _subtitle(
+    language: str,
+    *,
+    hash_match: bool = False,
+    provider: SubtitleProvider = SubtitleProvider.OPENSUBTITLES,
+    downloads: int = 0,
+    hearing_impaired: bool = False,
+) -> Subtitle:
+    return Subtitle(
+        provider=provider,
+        file_id=f"{language}-{downloads}",
+        language=language,
+        release="",
+        downloads=downloads,
+        hash_match=hash_match,
+        hearing_impaired=hearing_impaired,
+        title="",
+    )
+
+
+def _zip(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        for name, body in files.items():
+            bundle.writestr(name, body)
+    return buffer.getvalue()
+
+
+class ReleaseNames(unittest.TestCase):
+    def test_resolution(self) -> None:
+        self.assertEqual(app.resolution_of("Dune.Part.Two.2024.2160p.WEB-DL"), Resolution.UHD)
+        self.assertEqual(app.resolution_of("Movie 4K HDR"), Resolution.UHD)
+        self.assertEqual(app.resolution_of("Show.S01E02.1080p.WEB"), Resolution.FULL_HD)
+        self.assertEqual(app.resolution_of("Show.S01E02.720p"), Resolution.HD)
+        self.assertEqual(app.resolution_of("Old.Movie.DVDRip.XviD"), Resolution.SD)
+        self.assertEqual(app.resolution_of("Something"), Resolution.UNKNOWN)
+
+    def test_resolution_needs_a_whole_word(self) -> None:
+        # "4k" dentro de outra palavra não conta
+        self.assertEqual(app.resolution_of("The.4kids.Show"), Resolution.UNKNOWN)
+
+    def test_tags(self) -> None:
+        tags = app.release_tags("Movie.2023.2160p.UHD.BluRay.REMUX.HDR10.DV.HEVC")
+        self.assertEqual(
+            set(tags), {ReleaseTag.X265, ReleaseTag.HDR, ReleaseTag.DOLBY_VISION, ReleaseTag.REMUX}
+        )
+        self.assertEqual(app.release_tags("Movie.2024.HDCAM.x264"), (ReleaseTag.CAM,))
+        self.assertEqual(app.release_tags("Movie.2024.1080p.AV1"), (ReleaseTag.AV1,))
+        self.assertEqual(app.release_tags("Camera.Obscura.2024"), ())
+
+    def test_infohash_declared_wins(self) -> None:
+        declared = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+        self.assertEqual(app.infohash_of(declared, ""), declared.lower())
+
+    def test_infohash_from_magnet_hex_and_base32(self) -> None:
+        hexa = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(app.infohash_of("", f"magnet:?xt=urn:btih:{hexa.upper()}&dn=x"), hexa)
+        b32 = base64.b32encode(bytes.fromhex(hexa)).decode().lower()
+        self.assertEqual(app.infohash_of("", f"magnet:?xt=urn:btih:{b32}"), hexa)
+        self.assertEqual(app.infohash_of("nope", "http://example/file.torrent"), "")
+
+    def test_search_result_from_json(self) -> None:
+        result = SearchResult.from_json(
+            {
+                "Title": "Movie.2024.1080p.x265",
+                "Tracker": "YTS",
+                "Size": 2 * GB,
+                "Seeders": 12,
+                "Peers": None,
+                "Link": "http://jackett/dl",
+                "MagnetUri": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                "Guid": "http://details",
+            }
+        )
+        self.assertEqual(result.link.split(":")[0], "magnet")
+        self.assertEqual(result.infohash, "0123456789abcdef0123456789abcdef01234567")
+        self.assertEqual(result.resolution, Resolution.FULL_HD)
+        self.assertEqual(result.tags, (ReleaseTag.X265,))
+        self.assertEqual((result.seeders, result.peers), (12, 0))
+        self.assertEqual(result.details, "http://details")
+
+
+class GuessVideo(unittest.TestCase):
+    def test_movie_with_year(self) -> None:
+        self.assertEqual(
+            app.guess_video("Dune.Part.Two.2024.2160p.WEB-DL.mkv"),
+            VideoGuess(title="Dune Part Two", year=2024, season=None, episode=None),
+        )
+
+    def test_year_in_title_keeps_the_last_one(self) -> None:
+        guess = app.guess_video("Blade.Runner.2049.2017.1080p.mkv")
+        self.assertEqual((guess.title, guess.year), ("Blade Runner 2049", 2017))
+
+    def test_episode(self) -> None:
+        guess = app.guess_video("The.Office.US.S03E07.720p.HDTV.mkv")
+        self.assertEqual((guess.title, guess.season, guess.episode), ("The Office US", 3, 7))
+        self.assertTrue(guess.is_series)
+
+    def test_episode_with_x(self) -> None:
+        guess = app.guess_video("Show 2x05.avi")
+        self.assertEqual((guess.title, guess.season, guess.episode), ("Show", 2, 5))
+
+    def test_season_pack(self) -> None:
+        guess = app.guess_video("Severance.S02.1080p.WEB-DL")
+        self.assertEqual((guess.title, guess.season, guess.episode), ("Severance", 2, None))
+        self.assertTrue(guess.is_series)
+
+    def test_anime_absolute_episode(self) -> None:
+        guess = app.guess_video("[SubsPlease] Frieren - 05 (1080p) [ABCD1234].mkv")
+        self.assertEqual((guess.title, guess.season, guess.episode), ("Frieren", None, 5))
+
+    def test_path_and_subtitle_extension(self) -> None:
+        guess = app.guess_video("Pack/Movie.2001.srt")
+        self.assertEqual((guess.title, guess.year), ("Movie", 2001))
+        self.assertFalse(guess.is_series)
+
+
+class Subtitles(unittest.TestCase):
+    def test_rank(self) -> None:
+        languages = ("pt-pt", "pt-br", "en")
+        subtitles = [
+            _subtitle("en", downloads=900),
+            _subtitle("pt-BR", downloads=10),
+            _subtitle("pt-PT", provider=SubtitleProvider.SUBDL),
+            _subtitle("pt-PT", downloads=5, hearing_impaired=True),
+            _subtitle("pt-PT", downloads=3),
+            _subtitle("fr", hash_match=True),
+        ]
+        ranked = app.rank_subtitles(subtitles, languages)
+        # o hash primeiro, depois a língua, o fornecedor, sem HI e os mais descarregados
+        self.assertEqual(ranked[0].language, "fr")
+        self.assertEqual(
+            [(s.language, s.provider, s.hearing_impaired) for s in ranked[1:4]],
+            [
+                ("pt-PT", SubtitleProvider.OPENSUBTITLES, False),
+                ("pt-PT", SubtitleProvider.OPENSUBTITLES, True),
+                ("pt-PT", SubtitleProvider.SUBDL, False),
+            ],
+        )
+        self.assertEqual([s.language for s in ranked[4:]], ["pt-BR", "en"])
+
+    def test_opensubtitles_from_json(self) -> None:
+        subtitle = Subtitle.from_json(
+            {
+                "attributes": {
+                    "language": "pt-PT",
+                    "release": "Movie.2024.WEB",
+                    "download_count": 42,
+                    "moviehash_match": True,
+                    "hearing_impaired": False,
+                    "files": [{"file_id": 777}],
+                    "feature_details": {"movie_name": "Movie"},
+                }
+            }
+        )
+        assert subtitle is not None
+        self.assertEqual((subtitle.file_id, subtitle.downloads, subtitle.title), ("777", 42, "Movie"))
+        self.assertTrue(subtitle.hash_match)
+        self.assertIsNone(Subtitle.from_json({"attributes": {"files": []}}))
+        self.assertIsNone(Subtitle.from_json({"attributes": "x"}))
+
+    def test_subdl_from_json(self) -> None:
+        subtitle = Subtitle.from_subdl(
+            {"url": "/subtitle/123-456.zip", "language": "br_pt", "release_name": "Rel", "hi": True}
+        )
+        assert subtitle is not None
+        self.assertEqual((subtitle.language, subtitle.release), ("pt-BR", "Rel"))
+        self.assertTrue(subtitle.hearing_impaired)
+        # só aceita caminhos do próprio SubDL
+        self.assertIsNone(Subtitle.from_subdl({"url": "https://evil.example/x.zip"}))
+        self.assertIsNone(Subtitle.from_subdl({"url": "/subtitle/../../etc.zip/x"}))
+
+    def test_sync_summary(self) -> None:
+        self.assertEqual(
+            app.sync_summary("offset seconds: -31.62\nframerate scale factor: 1.042"),
+            "atraso -31.6 s, velocidade x1.042",
+        )
+        self.assertEqual(app.sync_summary("framerate scale factor: 1.000"), "já estava certa")
+
+    def test_sync_failure(self) -> None:
+        self.assertIn("boom", app.sync_failure("ok\nValueError exception: boom\n"))
+        self.assertIn("não conseguiu", app.sync_failure("nada"))
+
+    def test_pick_episode_from_pack(self) -> None:
+        archive = _zip(
+            {
+                "Show.S01E01.srt": b"one",
+                "Show.S01E02.srt": b"two-but-longer",
+                "Show.S01E12.srt": b"twelve-is-the-longest",
+                "readme.txt": b"x" * 100,
+            }
+        )
+        body, name = app.pick_from_zip(archive, VideoGuess("Show", None, 1, 2))
+        self.assertEqual((body, name), (b"two-but-longer", "Show.S01E02.srt"))
+
+    def test_pick_biggest_for_a_movie(self) -> None:
+        archive = _zip({"a/Movie.srt": b"short", "Movie.HI.srt": b"much longer text"})
+        body, name = app.pick_from_zip(archive, VideoGuess("Movie", 2020, None, None))
+        self.assertEqual((body, name), (b"much longer text", "Movie.HI.srt"))
+
+    def test_pick_fails(self) -> None:
+        with self.assertRaises(AppError):
+            app.pick_from_zip(b"not a zip", VideoGuess("Movie", None, None, None))
+        archive = _zip({"Show.S01E01.srt": b"1", "Show.S01E03.srt": b"3"})
+        with self.assertRaises(AppError):
+            app.pick_from_zip(archive, VideoGuess("Show", None, 1, 2))
+
+    def test_subtitle_path(self) -> None:
+        video = Path("/v/Movie (2020)/Movie (2020).mkv")
+        self.assertEqual(
+            app.subtitle_path(video, "pt-PT", "x.ass"), Path("/v/Movie (2020)/Movie (2020).pt-PT.ass")
+        )
+        self.assertEqual(app.subtitle_path(video, "en", "x.exe").suffix, ".srt")
+        self.assertEqual(app.subtitle_path(video, "en", "noext").suffix, ".srt")
+
+    def test_extracted_name(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / "Movie.mkv"
+            track = EmbeddedTrack(
+                stream=3,
+                codec="subrip",
+                language="eng",
+                title="",
+                text=True,
+                forced=False,
+                hearing_impaired=False,
+            )
+            first = app.extracted_name(video, track)
+            self.assertEqual(first.name, "Movie.en.srt")
+            first.touch()
+            self.assertEqual(app.extracted_name(video, track).name, "Movie.en.3.srt")
+            (Path(folder) / "Movie.en.3.srt").touch()
+            with self.assertRaises(AppError):
+                app.extracted_name(video, track)
+            forced = EmbeddedTrack(
+                stream=4,
+                codec="ass",
+                language="xyz",
+                title="",
+                text=True,
+                forced=True,
+                hearing_impaired=False,
+            )
+            self.assertEqual(app.extracted_name(video, forced).name, "Movie.und.forced.ass")
+
+
+class Placement(unittest.TestCase):
+    library = LibraryConfig(movies=Path("/lib/Filmes"), series=Path("/lib/Séries"))
+
+    def _files(self, *items: tuple[str, int]) -> list[TorrentFile]:
+        return [
+            TorrentFile(index=i, name=name, size=size, progress=1.0) for i, (name, size) in enumerate(items)
+        ]
+
+    def _renames(self, placement: app.Placement) -> dict[str, str]:
+        return {rename.old: rename.new for rename in placement.renames}
+
+    def test_movie_folder(self) -> None:
+        placement = app.plan_placement(
+            "Dune.Part.Two.2024.1080p.WEB-DL",
+            self._files(
+                ("Dune.Part.Two.2024.1080p.WEB-DL/Dune.Part.Two.2024.1080p.WEB-DL.mkv", 4 * GB),
+                ("Dune.Part.Two.2024.1080p.WEB-DL/Dune.Part.Two.2024.1080p.WEB-DL.en.srt", 90_000),
+                ("Dune.Part.Two.2024.1080p.WEB-DL/Sample/sample.mkv", 50_000_000),
+                ("Dune.Part.Two.2024.1080p.WEB-DL/info.nfo", 1_000),
+            ),
+            self.library,
+        )
+        self.assertEqual(placement.kind, MediaKind.MOVIE)
+        self.assertEqual(placement.title, "Dune Part Two (2024)")
+        self.assertEqual(placement.location, Path("/lib/Filmes"))
+        renames = self._renames(placement)
+        root = "Dune.Part.Two.2024.1080p.WEB-DL/"
+        self.assertEqual(
+            renames[root + "Dune.Part.Two.2024.1080p.WEB-DL.mkv"],
+            "Dune Part Two (2024)/Dune Part Two (2024).mkv",
+        )
+        self.assertEqual(
+            renames[root + "Dune.Part.Two.2024.1080p.WEB-DL.en.srt"],
+            "Dune Part Two (2024)/Dune Part Two (2024).en.srt",
+        )
+        self.assertEqual(renames[root + "info.nfo"], "Dune Part Two (2024)/info.nfo")
+
+    def test_single_file_movie(self) -> None:
+        placement = app.plan_placement(
+            "the.thing.1982.mkv", self._files(("the.thing.1982.mkv", 2 * GB)), self.library
+        )
+        self.assertEqual(placement.title, "The Thing (1982)")
+        self.assertEqual(
+            self._renames(placement), {"the.thing.1982.mkv": "The Thing (1982)/The Thing (1982).mkv"}
+        )
+
+    def test_season_pack(self) -> None:
+        placement = app.plan_placement(
+            "Severance.S02.1080p.WEB-DL",
+            self._files(
+                ("Severance.S02.1080p.WEB-DL/Severance.S02E01.1080p.mkv", GB),
+                ("Severance.S02.1080p.WEB-DL/Severance.S02E02.1080p.mkv", GB),
+                ("Severance.S02.1080p.WEB-DL/Severance.S02E02.1080p.pt.srt", 50_000),
+            ),
+            self.library,
+        )
+        self.assertEqual(placement.kind, MediaKind.SERIES)
+        self.assertEqual(placement.location, Path("/lib/Séries/Severance"))
+        renames = self._renames(placement)
+        root = "Severance.S02.1080p.WEB-DL/"
+        self.assertEqual(renames[root + "Severance.S02E01.1080p.mkv"], "Temporada 2/Severance - S02E01.mkv")
+        self.assertEqual(
+            renames[root + "Severance.S02E02.1080p.pt.srt"], "Temporada 2/Severance - S02E02.pt.srt"
+        )
+
+    def test_anime_episode(self) -> None:
+        placement = app.plan_placement(
+            "[SubsPlease] Frieren - 05 (1080p).mkv",
+            self._files(("[SubsPlease] Frieren - 05 (1080p).mkv", 700_000_000)),
+            self.library,
+        )
+        self.assertEqual(placement.kind, MediaKind.SERIES)
+        self.assertEqual(
+            self._renames(placement), {"[SubsPlease] Frieren - 05 (1080p).mkv": "Frieren - 05.mkv"}
+        )
+
+    def test_not_placed(self) -> None:
+        with self.assertRaises(NotPlaced):
+            app.plan_placement("Album", self._files(("Album/01.flac", 30_000_000)), self.library)
+        with self.assertRaises(NotPlaced):
+            app.plan_placement(
+                "Trilogy.1080p",
+                self._files(("Trilogy/One.2001.mkv", 2 * GB), ("Trilogy/Two.2002.mkv", 2 * GB)),
+                self.library,
+            )
+        with self.assertRaises(NotPlaced):
+            app.plan_placement("Show.S01.1080p", self._files(("Show.S01/Extras.mkv", 2 * GB)), self.library)
+
+
+class Helpers(unittest.TestCase):
+    def test_clean_name(self) -> None:
+        self.assertEqual(app.clean_name('AC/DC: "Live"? '), "AC DC Live")
+        self.assertEqual(app.clean_name("the thing"), "The Thing")
+        self.assertEqual(app.clean_name("Already Fine..."), "Already Fine")
+
+    def test_travels_with_video(self) -> None:
+        self.assertTrue(app.travels_with_video("Movie.pt-PT.srt"))
+        self.assertTrue(app.travels_with_video("Movie.pt-PT.srt.orig"))
+        self.assertFalse(app.travels_with_video("Movie.nfo"))
+        self.assertFalse(app.travels_with_video("Movie.orig"))
+
+    def test_glob_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("Show [1080p].srt", "Show 1.srt"):
+                (Path(folder) / name).touch()
+            found = sorted(p.name for p in Path(folder).glob(app.glob_escape("Show [1080p]") + ".*"))
+            self.assertEqual(found, ["Show [1080p].srt"])
+
+    def test_torrent_from_json(self) -> None:
+        torrent = app.Torrent.from_json(
+            {"hash": "ab", "name": "n", "progress": 0.5, "dlspeed": 10, "eta": "9"}
+        )
+        # a fronteira é estrita: o que não vem com o tipo certo fica a zero
+        self.assertEqual(
+            (torrent.hash, torrent.progress, torrent.download_speed, torrent.eta), ("ab", 0.5, 10, 0)
+        )
+        item = TorrentFile.from_json({"index": 2, "name": "a/b.mkv", "size": 5, "progress": 1})
+        self.assertEqual(item, TorrentFile(index=2, name="a/b.mkv", size=5, progress=1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
