@@ -584,3 +584,97 @@ class TmdbLookup(unittest.TestCase):
         self.assertIsNone(self.tmdb(fake, key="").lookup(MediaKind.MOVIE, "Dune", None))
         self.assertEqual(fake.urls, [])
         self.assertEqual(list(self.cache.iterdir()), [])
+
+
+def _os_item(file_id: int, title: str, *, parent: str = "", hash_match: bool = False) -> dict[str, object]:
+    details: dict[str, object] = {"title": title, "movie_name": f"2026 - {title}"}
+    if parent:
+        details["parent_title"] = parent
+    return {
+        "attributes": {
+            "language": "en",
+            "release": title,
+            "files": [{"file_id": file_id}],
+            "moviehash_match": hash_match,
+            "feature_details": details,
+        }
+    }
+
+
+class FakeOpenSubtitles(app.OpenSubtitles):
+    """Responde ao /features e ao /subtitles sem rede e guarda os URLs pedidos."""
+
+    def __init__(self, features: list[dict[str, object]], subtitles: list[dict[str, object]]) -> None:
+        super().__init__(app.SubtitlesConfig(api_key="k"))
+        self.features = features
+        self.subtitles = subtitles
+        self.urls: list[str] = []
+
+    def _request(
+        self, url: str, payload: dict[str, object] | None = None, auth: bool = False
+    ) -> dict[str, object]:
+        self.urls.append(url)
+        return {"data": self.features if "/features?" in url else self.subtitles}
+
+
+class SubtitleWork(unittest.TestCase):
+    def test_title_key(self) -> None:
+        self.assertEqual(app.title_key("The Lord of the Rings: Return"), "lord of the rings return")
+        self.assertEqual(app.title_key("Amélie & Co."), "amelie and co")
+        self.assertTrue(app.same_work("Spider-Man: No Way Home", "Spider Man No Way Home"))
+        self.assertFalse(app.same_work("", "Movie"))
+        self.assertFalse(app.same_work("BTS: The Return", "Return To Silent Hill"))
+
+    def test_work_from_json(self) -> None:
+        episode = Subtitle.from_json(_os_item(1, "rX", parent="The Gifted"))
+        movie = Subtitle.from_json(_os_item(2, "Return to Silent Hill"))
+        assert episode is not None and movie is not None
+        self.assertEqual((episode.work, movie.work), ("The Gifted", "Return to Silent Hill"))
+
+    def test_movie_by_feature_with_year_off_by_one(self) -> None:
+        # a base tem o filme em 2025, o ficheiro diz 2026: pede pelo id, não por texto+ano
+        fake = FakeOpenSubtitles(
+            [
+                {"attributes": {"feature_id": "9", "year": "2025", "title": "return to silent hill"}},
+                {"attributes": {"feature_id": "8", "year": "2026", "title": "silent hill review"}},
+            ],
+            [_os_item(1, "Return to Silent Hill")],
+        )
+        found = fake.search(VideoGuess("Return To Silent Hill", 2026, None, None), None)
+        self.assertEqual([s.file_id for s in found], ["1"])
+        self.assertIn("id=9", fake.urls[-1])
+        self.assertNotIn("query=", fake.urls[-1])
+
+    def test_fuzzy_results_and_hash_collisions_are_dropped(self) -> None:
+        fake = FakeOpenSubtitles(
+            [],
+            [
+                _os_item(1, "rX", parent="The Gifted", hash_match=True),
+                _os_item(2, "BTS: THE RETURN"),
+                _os_item(3, "Return to Silent Hill"),
+            ],
+        )
+        found = fake.search(VideoGuess("Return To Silent Hill", 2026, None, None), "abc")
+        self.assertEqual([s.file_id for s in found], ["3"])
+        self.assertIn("query=return+to+silent+hill", fake.urls[-1])
+        self.assertIn("year=2026", fake.urls[-1])
+
+    def test_same_name_movies_without_year_fall_back_to_text(self) -> None:
+        fake = FakeOpenSubtitles(
+            [
+                {"attributes": {"feature_id": "1", "year": "1982", "title": "the thing"}},
+                {"attributes": {"feature_id": "2", "year": "2011", "title": "the thing"}},
+            ],
+            [],
+        )
+        fake.search(VideoGuess("The Thing", None, None, None), None)
+        self.assertIn("query=the+thing", fake.urls[-1])
+
+    def test_series_search_by_text_filtered_by_show(self) -> None:
+        fake = FakeOpenSubtitles(
+            [], [_os_item(1, "Hello", parent="Severance"), _os_item(2, "Other", parent="Severance Pay")]
+        )
+        found = fake.search(VideoGuess("Severance", None, 2, 3), None)
+        self.assertEqual([s.file_id for s in found], ["1"])
+        self.assertEqual(len(fake.urls), 1)
+        self.assertIn("type=episode", fake.urls[0])

@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -348,6 +349,13 @@ def _json_list(raw: bytes) -> list[dict[str, Any]]:
 
 def _int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _digits(value: object) -> int:
+    """Um inteiro que a API pode mandar como número ou como texto."""
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return _int(value)
 
 
 def _float(value: object) -> float:
@@ -736,6 +744,8 @@ class Subtitle:
     hash_match: bool
     hearing_impaired: bool
     title: str
+    # a obra a que pertence (filme ou série), para não aceitar legendas de outra; "" = não se sabe
+    work: str = ""
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> Subtitle | None:
@@ -747,9 +757,10 @@ class Subtitle:
         if not isinstance(files, list) or not files or not isinstance(files[0], dict):
             return None
         details = attributes.get("feature_details")
-        title = (
-            _str(details.get("movie_name")) or _str(details.get("title")) if isinstance(details, dict) else ""
-        )
+        title = work = ""
+        if isinstance(details, dict):
+            title = _str(details.get("movie_name")) or _str(details.get("title"))
+            work = _str(details.get("parent_title")) or _str(details.get("title"))
         file_id = _int(files[0].get("file_id"))
         if not file_id:
             return None
@@ -762,6 +773,7 @@ class Subtitle:
             hash_match=attributes.get("moviehash_match") is True,
             hearing_impaired=attributes.get("hearing_impaired") is True,
             title=title,
+            work=work,
         )
 
     @classmethod
@@ -780,6 +792,19 @@ class Subtitle:
             hearing_impaired=item.get("hi") is True,
             title=_str(item.get("name")),
         )
+
+
+def title_key(title: str) -> str:
+    """Um título comparável: sem acentos, pontuação, maiúsculas nem "The" no início."""
+    plain = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode().lower()
+    words = re.sub(r"[^a-z0-9]+", " ", plain.replace("&", " and ")).split()
+    if words and words[0] in ("the", "a", "an"):
+        words = words[1:]
+    return " ".join(words)
+
+
+def same_work(work: str, title: str) -> bool:
+    return bool(work) and title_key(work) == title_key(title)
 
 
 def rank_subtitles(subtitles: list[Subtitle], languages: tuple[str, ...]) -> list[Subtitle]:
@@ -881,24 +906,51 @@ class OpenSubtitles:
         if not self._token:
             raise AppError(HTTPStatus.BAD_GATEWAY, "o OpenSubtitles não devolveu token (user/password?)")
 
+    def _get(self, path: str, params: dict[str, str]) -> dict[str, Any]:
+        # a API pede parâmetros ordenados e em minúsculas (senão redireciona)
+        return self._request(f"{OPENSUBTITLES_API}/{path}?{urllib.parse.urlencode(sorted(params.items()))}")
+
+    def _movie(self, guess: VideoGuess) -> int | None:
+        """O id do filme com este título (o ano do ficheiro pode diferir 1 do da base)."""
+        reply = self._get("features", {"query": guess.title.lower(), "type": "movie"})
+        found: list[tuple[int, int]] = []
+        for item in reply.get("data", []):
+            attributes = item.get("attributes") if isinstance(item, dict) else None
+            if not isinstance(attributes, dict) or not same_work(_str(attributes.get("title")), guess.title):
+                continue
+            # o /features devolve números como texto
+            feature = _digits(attributes.get("feature_id"))
+            year = _digits(attributes.get("year"))
+            gap = abs(year - guess.year) if guess.year is not None and year else 0
+            if feature and gap <= 1:
+                found.append((gap, feature))
+        found.sort()
+        # sem ano, dois filmes com o mesmo nome (remakes) não se distinguem
+        if not found or (len(found) > 1 and found[0][0] == found[1][0]):
+            return None
+        return found[0][1]
+
     def search(self, guess: VideoGuess, file_hash: str | None) -> list[Subtitle]:
-        params: dict[str, str] = {
-            "languages": ",".join(sorted(self._config.languages)),
-            "query": guess.title.lower(),
-        }
+        params: dict[str, str] = {"languages": ",".join(sorted(self._config.languages))}
         if file_hash:
             params["moviehash"] = file_hash
         if guess.season is not None and guess.episode is not None:
             params["season_number"] = str(guess.season)
             params["episode_number"] = str(guess.episode)
             params["type"] = "episode"
-        elif guess.year is not None:
-            params["year"] = str(guess.year)
-        # a API pede parâmetros ordenados e em minúsculas (senão redireciona)
-        query = urllib.parse.urlencode(sorted(params.items()))
-        reply = self._request(f"{OPENSUBTITLES_API}/subtitles?{query}")
+        # séries têm muitas vezes o mesmo nome e os ficheiros não trazem o ano: por texto + filtro
+        movie = None if guess.is_series else self._movie(guess)
+        if movie is not None:
+            params["id"] = str(movie)
+        else:
+            # a pesquisa por texto é difusa ("return", "to"…): o filtro abaixo tira o que não é da obra
+            params["query"] = guess.title.lower()
+            if not guess.is_series and guess.year is not None:
+                params["year"] = str(guess.year)
+        reply = self._get("subtitles", params)
         found = [Subtitle.from_json(item) for item in reply.get("data", []) if isinstance(item, dict)]
-        return [subtitle for subtitle in found if subtitle is not None]
+        # nem o hash salva uma legenda de outra obra (há hashes iguais em ficheiros diferentes)
+        return [s for s in found if s is not None and same_work(s.work, guess.title)]
 
     def download(self, file_id: int) -> tuple[bytes, str, int]:
         if file_id <= 0:
