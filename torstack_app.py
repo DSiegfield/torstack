@@ -1,0 +1,1811 @@
+"""Torstack: pesquisa no Jackett, downloads no qBittorrent e legendas numa página local.
+
+Legendas: OpenSubtitles, SubDL e as faixas que vêm dentro do vídeo.
+
+Só biblioteca padrão. Corre como serviço do torstack.target em http://127.0.0.1:8099.
+Configuração opcional em ~/.config/torstack/app.toml (ver app.example.toml).
+Também vigia os downloads: quando um acaba, avisa (notify-send) e arruma os vídeos na biblioteca.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import enum
+import http.cookiejar
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+HOST = "127.0.0.1"
+PORT = 8099
+CONFIG_PATH = Path.home() / ".config/torstack/app.toml"
+JACKETT_CONFIG = Path.home() / ".config/Jackett/ServerConfig.json"
+JACKETT_INDEXERS = Path.home() / ".config/Jackett/Indexers"
+VIDEOS = Path.home() / "Videos"
+PAGE = Path(__file__).with_name("index.html")
+USER_AGENT = "torstack v0.1"
+TIMEOUT = 60
+# o Byparr leva ~1 min por desafio da Cloudflare e trata um de cada vez
+SEARCH_TIMEOUT = 200
+VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".webm"})
+OPENSUBTITLES_API = "https://api.opensubtitles.com/api/v1"
+SUBDL_API = "https://api.subdl.com/api/v1/subtitles"
+SUBDL_DOWNLOADS = "https://dl.subdl.com"
+# as nossas línguas → códigos do SubDL (e de volta, para o nome do ficheiro)
+SUBDL_LANGUAGES = {
+    "pt-pt": "PT",
+    "pt-br": "BR_PT",
+    "en": "EN",
+    "es": "ES",
+    "fr": "FR",
+    "de": "DE",
+    "it": "IT",
+}
+SUBDL_NAMES = {"PT": "pt-PT", "BR_PT": "pt-BR"}
+# o zip vem de fora: nada de legendas com mais do que isto descomprimido
+SUBTITLE_MAX_BYTES = 5 * 1024 * 1024
+# faixas de legendas de texto (as de imagem, PGS/VobSub, não passam a .srt)
+TEXT_SUBTITLE_CODECS = {
+    "subrip": ".srt",
+    "srt": ".srt",
+    "mov_text": ".srt",
+    "text": ".srt",
+    "ass": ".ass",
+    "ssa": ".ass",
+    "webvtt": ".vtt",
+}
+# ISO 639-2 das faixas → o código curto que o mpv e a app usam no nome do ficheiro
+TRACK_LANGUAGES = {
+    "eng": "en",
+    "por": "pt",
+    "pob": "pt-BR",
+    "spa": "es",
+    "fre": "fr",
+    "fra": "fr",
+    "ger": "de",
+    "deu": "de",
+    "ita": "it",
+}
+EXTRACT_TIMEOUT = 10 * 60
+HASH_CHUNK = 65536
+SUBTITLE_EXTENSIONS = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sub"})
+# o ffsubsync não lê .sub (MicroDVD)
+SYNCABLE_EXTENSIONS = frozenset({".srt", ".ass", ".ssa", ".vtt"})
+# a legenda original fica ao lado com este sufixo (não é extensão de legenda, não aparece)
+ORIGINAL_SUFFIX = ".orig"
+SYNC_TIMEOUT = 15 * 60
+WATCH_EVERY = 10
+# estados do qBittorrent com o torrent completo e parado no sítio (nem a verificar nem a mover)
+SETTLED_STATES = frozenset({"uploading", "stalledUP", "queuedUP", "stoppedUP", "pausedUP", "forcedUP"})
+
+
+class AppError(Exception):
+    def __init__(self, status: HTTPStatus, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class Category(enum.Enum):
+    """Categorias do Jackett (códigos Newznab)."""
+
+    ALL = ""
+    MOVIES = "2000"
+    TV = "5000"
+    ANIME = "5070"
+    MUSIC = "3000"
+    BOOKS = "7000"
+    SOFTWARE = "4000"
+
+
+class Service(enum.Enum):
+    QBITTORRENT = 8080
+    JACKETT = 9117
+    BYPARR = 8191
+
+
+class TorrentAction(enum.Enum):
+    STOP = "stop"
+    START = "start"
+    DELETE = "delete"
+
+
+class Resolution(enum.Enum):
+    UHD = "2160p"
+    FULL_HD = "1080p"
+    HD = "720p"
+    SD = "SD"
+    UNKNOWN = ""
+
+
+class ReleaseTag(enum.Enum):
+    X265 = "x265"
+    AV1 = "AV1"
+    HDR = "HDR"
+    DOLBY_VISION = "DV"
+    REMUX = "REMUX"
+    CAM = "CAM"
+
+
+class SyncState(enum.Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class SubtitleProvider(enum.Enum):
+    OPENSUBTITLES = "opensubtitles"
+    SUBDL = "subdl"
+
+
+class MediaKind(enum.Enum):
+    MOVIE = "movie"
+    SERIES = "series"
+
+
+# ---------- configuração (fronteira tipada do TOML) ----------
+
+
+def _text(table: dict[str, Any], key: str, default: str) -> str:
+    value = table.get(key, default)
+    if not isinstance(value, str):
+        raise TypeError(f"{key} tem de ser texto em {CONFIG_PATH}")
+    return value
+
+
+def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
+    value = data.get(key, {})
+    if not isinstance(value, dict):
+        raise TypeError(f"[{key}] tem de ser uma tabela em {CONFIG_PATH}")
+    return value
+
+
+@dataclass(frozen=True)
+class QbitConfig:
+    url: str = "http://127.0.0.1:8080"
+    username: str = "admin"
+    password: str = "adminadmin"
+
+
+@dataclass(frozen=True)
+class SubtitlesConfig:
+    api_key: str = ""
+    username: str = ""
+    password: str = ""
+    languages: tuple[str, ...] = ("pt-pt", "pt-br", "en")
+    # chave grátis do SubDL ([subdl] api_key): segunda fonte quando o OpenSubtitles não chega
+    subdl_key: str = ""
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
+
+    @property
+    def any_provider(self) -> bool:
+        return bool(self.api_key or self.subdl_key)
+
+    @property
+    def has_account(self) -> bool:
+        """Sem conta, a API deixa descarregar poucas legendas por dia (por IP)."""
+        return bool(self.username and self.password)
+
+
+@dataclass(frozen=True)
+class LibraryConfig:
+    """Para onde vão os downloads acabados e quando o qBittorrent deixa de partilhar."""
+
+    enabled: bool = True
+    movies: Path = VIDEOS / "Filmes"
+    series: Path = VIDEOS / "Séries"
+    notify: bool = True
+    max_ratio: float = 2.0
+    max_seeding_minutes: int = 7 * 24 * 60
+
+
+def _flag(table: dict[str, Any], key: str, default: bool) -> bool:
+    value = table.get(key, default)
+    if not isinstance(value, bool):
+        raise TypeError(f"{key} tem de ser true/false em {CONFIG_PATH}")
+    return value
+
+
+def _number(table: dict[str, Any], key: str, default: float) -> float:
+    value = table.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{key} tem de ser um número em {CONFIG_PATH}")
+    return float(value)
+
+
+def _folder(table: dict[str, Any], key: str, default: Path) -> Path:
+    path = Path(_text(table, key, str(default))).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{key} tem de ser um caminho absoluto em {CONFIG_PATH}")
+    return path
+
+
+@dataclass(frozen=True)
+class Config:
+    qbit: QbitConfig
+    subtitles: SubtitlesConfig
+    library: LibraryConfig
+    jackett_url: str = "http://127.0.0.1:9117"
+
+    @classmethod
+    def load(cls) -> Config:
+        data: dict[str, Any] = {}
+        if CONFIG_PATH.exists():
+            with CONFIG_PATH.open("rb") as handle:
+                data = tomllib.load(handle)
+        qbit = _table(data, "qbittorrent")
+        subs = _table(data, "opensubtitles")
+        library = _table(data, "library")
+        languages = subs.get("languages", list(SubtitlesConfig.languages))
+        if not isinstance(languages, list) or not all(isinstance(lang, str) for lang in languages):
+            raise ValueError(f"languages tem de ser uma lista de textos em {CONFIG_PATH}")
+        return cls(
+            qbit=QbitConfig(
+                url=_text(qbit, "url", QbitConfig.url),
+                username=_text(qbit, "username", QbitConfig.username),
+                password=_text(qbit, "password", QbitConfig.password),
+            ),
+            subtitles=SubtitlesConfig(
+                api_key=_text(subs, "api_key", ""),
+                username=_text(subs, "username", ""),
+                password=_text(subs, "password", ""),
+                languages=tuple(lang.lower() for lang in languages),
+                subdl_key=_text(_table(data, "subdl"), "api_key", ""),
+            ),
+            library=LibraryConfig(
+                enabled=_flag(library, "enabled", LibraryConfig.enabled),
+                movies=_folder(library, "movies", LibraryConfig.movies),
+                series=_folder(library, "series", LibraryConfig.series),
+                notify=_flag(library, "notify", LibraryConfig.notify),
+                max_ratio=_number(library, "max_ratio", LibraryConfig.max_ratio),
+                max_seeding_minutes=int(
+                    _number(library, "max_seeding_minutes", LibraryConfig.max_seeding_minutes)
+                ),
+            ),
+            jackett_url=_text(_table(data, "jackett"), "url", "http://127.0.0.1:9117"),
+        )
+
+
+# ---------- HTTP de saída ----------
+
+
+def _fetch(
+    request: urllib.request.Request,
+    opener: urllib.request.OpenerDirector | None = None,
+    timeout: float = TIMEOUT,
+) -> bytes:
+    try:
+        if opener is None:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body: bytes = response.read()
+        else:
+            with opener.open(request, timeout=timeout) as response:
+                body = response.read()
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        host = urllib.parse.urlsplit(request.full_url).netloc
+        raise AppError(HTTPStatus.BAD_GATEWAY, f"{host} não está a responder ({error})") from error
+    return body
+
+
+def _json_object(raw: bytes) -> dict[str, Any]:
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise AppError(HTTPStatus.BAD_GATEWAY, "resposta inesperada (não é um objeto JSON)")
+    return value
+
+
+def _json_list(raw: bytes) -> list[dict[str, Any]]:
+    value = json.loads(raw)
+    if not isinstance(value, list):
+        raise AppError(HTTPStatus.BAD_GATEWAY, "resposta inesperada (não é uma lista JSON)")
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _float(value: object) -> float:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0.0
+
+
+def _str(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+# ---------- Jackett ----------
+
+
+def _token(pattern: str) -> re.Pattern[str]:
+    """Palavra inteira num nome de release (separada por ponto, espaço, traço, parêntesis...)."""
+    return re.compile(rf"(?<![a-z0-9])(?:{pattern})(?![a-z0-9])", re.IGNORECASE)
+
+
+_RESOLUTIONS = (
+    (Resolution.UHD, _token(r"2160p|4k|uhd")),
+    (Resolution.FULL_HD, _token(r"1080[pi]")),
+    (Resolution.HD, _token(r"720p")),
+    (Resolution.SD, _token(r"480p|576p|dvdrip|xvid|divx")),
+)
+_RELEASE_TAGS = (
+    (ReleaseTag.X265, _token(r"x\.?265|h\.?265|hevc")),
+    (ReleaseTag.AV1, _token(r"av1")),
+    (ReleaseTag.HDR, _token(r"hdr(?:10)?\+?")),
+    (ReleaseTag.DOLBY_VISION, _token(r"dv|dovi|dolby[ .]?vision")),
+    (ReleaseTag.REMUX, _token(r"remux")),
+    (ReleaseTag.CAM, _token(r"cam|hdcam|camrip|hdts|telesync|telecine")),
+)
+_BTIH = re.compile(r"xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})", re.IGNORECASE)
+
+
+def resolution_of(title: str) -> Resolution:
+    return next((value for value, pattern in _RESOLUTIONS if pattern.search(title)), Resolution.UNKNOWN)
+
+
+def release_tags(title: str) -> tuple[ReleaseTag, ...]:
+    return tuple(tag for tag, pattern in _RELEASE_TAGS if pattern.search(title))
+
+
+def infohash_of(declared: str, link: str) -> str:
+    """Infohash em hex minúsculo (o mesmo torrent em vários indexers dá o mesmo); "" se não se souber."""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", declared):
+        return declared.lower()
+    if not (match := _BTIH.search(link)):
+        return ""
+    value = match.group(1)
+    return value.lower() if len(value) == 40 else base64.b32decode(value.upper()).hex()
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    title: str
+    tracker: str
+    category: str
+    size: int
+    seeders: int
+    peers: int
+    published: str
+    link: str
+    details: str
+    infohash: str
+    resolution: Resolution
+    tags: tuple[ReleaseTag, ...]
+
+    @classmethod
+    def from_json(cls, item: dict[str, Any]) -> SearchResult:
+        title = _str(item.get("Title"))
+        link = _str(item.get("MagnetUri")) or _str(item.get("Link"))
+        return cls(
+            title=title,
+            tracker=_str(item.get("Tracker")),
+            category=_str(item.get("CategoryDesc")),
+            size=_int(item.get("Size")),
+            seeders=_int(item.get("Seeders")),
+            peers=_int(item.get("Peers")),
+            published=_str(item.get("PublishDate")),
+            link=link,
+            details=_str(item.get("Details")) or _str(item.get("Guid")),
+            infohash=infohash_of(_str(item.get("InfoHash")), link),
+            resolution=resolution_of(title),
+            tags=release_tags(title),
+        )
+
+
+@dataclass(frozen=True)
+class IndexerFailure:
+    name: str
+    error: str
+
+
+@dataclass(frozen=True)
+class SearchReply:
+    results: list[SearchResult]
+    failures: list[IndexerFailure]
+
+
+def jackett_api_key() -> str:
+    try:
+        data = json.loads(JACKETT_CONFIG.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError as error:
+        raise AppError(HTTPStatus.SERVICE_UNAVAILABLE, "configuração do Jackett não encontrada") from error
+    key = data.get("APIKey") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key:
+        raise AppError(HTTPStatus.SERVICE_UNAVAILABLE, "o Jackett não tem API key")
+    return key
+
+
+def indexers() -> list[str]:
+    """Ids dos indexers configurados no Jackett (um .json por indexer)."""
+    return sorted(path.stem for path in JACKETT_INDEXERS.glob("*.json"))
+
+
+def search(config: Config, query: str, category: Category, indexer: str) -> SearchReply:
+    """Pesquisa num só indexer: a página pede-os em paralelo e mostra cada um quando chega."""
+    if indexer not in indexers():
+        raise AppError(HTTPStatus.BAD_REQUEST, f"indexer desconhecido: {indexer}")
+    params = [("apikey", jackett_api_key()), ("Query", query)]
+    if category is not Category.ALL:
+        params.append(("Category[]", category.value))
+    url = f"{config.jackett_url}/api/v2.0/indexers/{indexer}/results?{urllib.parse.urlencode(params)}"
+    try:
+        data = _json_object(_fetch(urllib.request.Request(url), timeout=SEARCH_TIMEOUT))
+    except (AppError, urllib.error.HTTPError) as error:
+        message = error.message if isinstance(error, AppError) else f"o Jackett deu {error.code}"
+        return SearchReply(results=[], failures=[IndexerFailure(name=indexer, error=message)])
+    raw_results = data.get("Results", [])
+    results = [SearchResult.from_json(item) for item in raw_results if isinstance(item, dict)]
+    results = [result for result in results if result.link]
+    results.sort(key=lambda result: result.seeders, reverse=True)
+    failures = [
+        IndexerFailure(name=_str(item.get("Name")), error=_str(item.get("Error")).split("\n", 1)[0][:200])
+        for item in data.get("Indexers", [])
+        if isinstance(item, dict) and item.get("Error")
+    ]
+    return SearchReply(results=results, failures=failures)
+
+
+# ---------- qBittorrent ----------
+
+
+@dataclass(frozen=True)
+class Torrent:
+    hash: str
+    name: str
+    progress: float
+    state: str
+    size: int
+    download_speed: int
+    upload_speed: int
+    eta: int
+    seeders: int
+    save_path: str
+    content_path: str
+
+    @classmethod
+    def from_json(cls, item: dict[str, Any]) -> Torrent:
+        return cls(
+            hash=_str(item.get("hash")),
+            name=_str(item.get("name")),
+            progress=_float(item.get("progress")),
+            state=_str(item.get("state")),
+            size=_int(item.get("size")),
+            download_speed=_int(item.get("dlspeed")),
+            upload_speed=_int(item.get("upspeed")),
+            eta=_int(item.get("eta")),
+            seeders=_int(item.get("num_seeds")),
+            save_path=_str(item.get("save_path")),
+            content_path=_str(item.get("content_path")),
+        )
+
+
+@dataclass(frozen=True)
+class TorrentFile:
+    index: int
+    name: str
+    size: int
+    progress: float
+
+    @classmethod
+    def from_json(cls, item: dict[str, Any]) -> TorrentFile:
+        return cls(
+            index=_int(item.get("index")),
+            name=_str(item.get("name")),
+            size=_int(item.get("size")),
+            progress=_float(item.get("progress")),
+        )
+
+
+class Qbit:
+    def __init__(self, config: QbitConfig) -> None:
+        self._config = config
+        self._lock = threading.Lock()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+
+    def _login(self) -> None:
+        body = urllib.parse.urlencode({"username": self._config.username, "password": self._config.password})
+        request = urllib.request.Request(f"{self._config.url}/api/v2/auth/login", data=body.encode())
+        request.add_header("Referer", self._config.url)
+        try:
+            reply = _fetch(request, self._opener)
+        except urllib.error.HTTPError as error:
+            raise AppError(HTTPStatus.BAD_GATEWAY, f"o qBittorrent recusou o login ({error.code})") from error
+        if reply.strip() == b"Fails.":
+            raise AppError(HTTPStatus.BAD_GATEWAY, "user/password do qBittorrent errados (ver app.toml)")
+
+    def _call(self, path: str, form: dict[str, str] | None = None) -> bytes:
+        url = f"{self._config.url}/api/v2/{path}"
+        with self._lock:
+            for attempt in (1, 2):
+                data = urllib.parse.urlencode(form).encode() if form is not None else None
+                request = urllib.request.Request(url, data=data)
+                request.add_header("Referer", self._config.url)
+                try:
+                    return _fetch(request, self._opener)
+                except urllib.error.HTTPError as error:
+                    if error.code in (401, 403) and attempt == 1:
+                        self._login()
+                        continue
+                    raise AppError(HTTPStatus.BAD_GATEWAY, f"qBittorrent: {path} deu {error.code}") from error
+        raise AssertionError("inalcançável")
+
+    def add(self, link: str) -> None:
+        reply = self._call("torrents/add", {"urls": link})
+        if reply.strip() == b"Fails.":
+            raise AppError(HTTPStatus.BAD_GATEWAY, "o qBittorrent não aceitou este torrent")
+
+    def torrents(self) -> list[Torrent]:
+        return [
+            Torrent.from_json(item)
+            for item in _json_list(self._call("torrents/info?sort=added_on&reverse=true"))
+        ]
+
+    def torrent(self, torrent_hash: str) -> Torrent:
+        query = urllib.parse.urlencode({"hashes": torrent_hash})
+        found = _json_list(self._call(f"torrents/info?{query}"))
+        if not found:
+            raise AppError(HTTPStatus.NOT_FOUND, "torrent não encontrado")
+        return Torrent.from_json(found[0])
+
+    def files(self, torrent_hash: str) -> list[TorrentFile]:
+        query = urllib.parse.urlencode({"hash": torrent_hash})
+        return [TorrentFile.from_json(item) for item in _json_list(self._call(f"torrents/files?{query}"))]
+
+    def act(self, torrent_hash: str, action: TorrentAction) -> None:
+        form = {"hashes": torrent_hash}
+        if action is TorrentAction.DELETE:
+            form["deleteFiles"] = "false"
+        self._call(f"torrents/{action.value}", form)
+
+    def default_save_path(self) -> Path:
+        return Path(self._call("app/defaultSavePath").decode().strip())
+
+    def rename_file(self, torrent_hash: str, old_path: str, new_path: str) -> None:
+        self._call("torrents/renameFile", {"hash": torrent_hash, "oldPath": old_path, "newPath": new_path})
+
+    def set_location(self, torrent_hash: str, location: Path) -> None:
+        self._call("torrents/setLocation", {"hashes": torrent_hash, "location": str(location)})
+
+    def set_preferences(self, preferences: dict[str, object]) -> None:
+        self._call("app/setPreferences", {"json": json.dumps(preferences)})
+
+
+# ---------- vídeos e legendas ----------
+
+_EPISODE = re.compile(r"[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})|(?<!\d)(\d{1,2})x(\d{2,3})(?!\d)")
+# pack de uma temporada: "S01", "Season 1", "Temporada 1"
+_SEASON = _token(r"s(\d{1,2})|(?:season|temporada)[ ._-]?(\d{1,2})")
+# anime com episódio absoluto: "[Grupo] Série - 05 (1080p)"
+_ABSOLUTE = re.compile(r"\s-\s(?!(?:19|20)\d\d\b)(\d{1,4})(?:v\d)?(?=\s|$)")
+# onde o título acaba quando não há ano nem episódio
+_JUNK = _token(
+    r"2160p|1080[pi]|720p|480p|4k|uhd|web[ .-]?(?:dl|rip)|blu-?ray|brrip|bdrip|hdtv|dvdrip"
+    r"|x\.?26[45]|h\.?26[45]|hevc|remux|complete|multi"
+)
+_YEAR = re.compile(r"(?<![\d])(19\d{2}|20\d{2})(?![\d])")
+_TAG = re.compile(r"^\s*[\[(][^\])]*[\])]\s*")
+
+
+@dataclass(frozen=True)
+class VideoGuess:
+    title: str
+    year: int | None
+    season: int | None
+    episode: int | None
+
+    @property
+    def is_series(self) -> bool:
+        return self.season is not None or self.episode is not None
+
+
+def guess_video(file_name: str) -> VideoGuess:
+    """Adivinha título/ano/temporada/episódio pelo nome de um ficheiro ou de um torrent."""
+    name = PurePosixPath(file_name).name
+    suffix = PurePosixPath(name).suffix.lower()
+    if suffix in VIDEO_EXTENSIONS or suffix in SUBTITLE_EXTENSIONS:
+        name = name[: -len(suffix)]
+    stem = _TAG.sub("", name)
+    season: int | None = None
+    episode: int | None = None
+    cuts = [len(stem)]
+    if match := _EPISODE.search(stem):
+        season = int(match.group(1) or match.group(3))
+        episode = int(match.group(2) or match.group(4))
+        cuts.append(match.start())
+    elif match := _SEASON.search(stem):
+        season = int(match.group(1) or match.group(2))
+        cuts.append(match.start())
+    elif match := _ABSOLUTE.search(stem):
+        episode = int(match.group(1))
+        cuts.append(match.start())
+    if match := _JUNK.search(stem):
+        cuts.append(match.start())
+    # o último ano antes do episódio, nunca no início (ex.: "Blade Runner 2049 2017" fica com 2017)
+    years = [match for match in _YEAR.finditer(stem) if 0 < match.start() < min(cuts)]
+    year = int(years[-1].group(1)) if years else None
+    if years:
+        cuts.append(years[-1].start())
+    title = re.sub(r"[._]+", " ", stem[: min(cuts)])
+    title = re.sub(r"\s+", " ", title).strip(" -([")
+    return VideoGuess(title=title or stem, year=year, season=season, episode=episode)
+
+
+def movie_hash(path: Path) -> str:
+    """Hash do OpenSubtitles: tamanho + soma dos 64 KB do início e do fim em palavras de 64 bits."""
+    size = path.stat().st_size
+    if size < HASH_CHUNK * 2:
+        raise ValueError("ficheiro pequeno demais para o hash")
+    total = size
+    with path.open("rb") as handle:
+        for offset in (0, size - HASH_CHUNK):
+            handle.seek(offset)
+            for (word,) in struct.iter_unpack("<Q", handle.read(HASH_CHUNK)):
+                total = (total + word) & 0xFFFFFFFFFFFFFFFF
+    return f"{total:016x}"
+
+
+@dataclass(frozen=True)
+class Video:
+    index: int
+    name: str
+    size: int
+    complete: bool
+    guess: VideoGuess
+    subtitles: list[str]
+    synced: list[str]
+
+
+@dataclass(frozen=True)
+class Subtitle:
+    provider: SubtitleProvider
+    # OpenSubtitles: o file_id numérico; SubDL: o caminho do zip (/subtitle/<id>.zip)
+    file_id: str
+    language: str
+    release: str
+    downloads: int
+    hash_match: bool
+    hearing_impaired: bool
+    title: str
+
+    @classmethod
+    def from_json(cls, item: dict[str, Any]) -> Subtitle | None:
+        """Um resultado do OpenSubtitles."""
+        attributes = item.get("attributes")
+        if not isinstance(attributes, dict):
+            return None
+        files = attributes.get("files")
+        if not isinstance(files, list) or not files or not isinstance(files[0], dict):
+            return None
+        details = attributes.get("feature_details")
+        title = (
+            _str(details.get("movie_name")) or _str(details.get("title")) if isinstance(details, dict) else ""
+        )
+        file_id = _int(files[0].get("file_id"))
+        if not file_id:
+            return None
+        return cls(
+            provider=SubtitleProvider.OPENSUBTITLES,
+            file_id=str(file_id),
+            language=_str(attributes.get("language")),
+            release=_str(attributes.get("release")),
+            downloads=_int(attributes.get("download_count")),
+            hash_match=attributes.get("moviehash_match") is True,
+            hearing_impaired=attributes.get("hearing_impaired") is True,
+            title=title,
+        )
+
+    @classmethod
+    def from_subdl(cls, item: dict[str, Any]) -> Subtitle | None:
+        link = _str(item.get("url"))
+        if not SUBDL_LINK.fullmatch(link):
+            return None
+        code = _str(item.get("language")).upper()
+        return cls(
+            provider=SubtitleProvider.SUBDL,
+            file_id=link,
+            language=SUBDL_NAMES.get(code, code.lower()),
+            release=_str(item.get("release_name")) or _str(item.get("name")),
+            downloads=0,
+            hash_match=False,
+            hearing_impaired=item.get("hi") is True,
+            title=_str(item.get("name")),
+        )
+
+
+def rank_subtitles(subtitles: list[Subtitle], languages: tuple[str, ...]) -> list[Subtitle]:
+    """Primeiro as que batem com o hash, depois pela ordem das línguas; o OpenSubtitles à frente do SubDL."""
+    order = {language: rank for rank, language in enumerate(languages)}
+    providers = list(SubtitleProvider)
+    return sorted(
+        subtitles,
+        key=lambda s: (
+            not s.hash_match,
+            order.get(s.language.lower(), len(order)),
+            providers.index(s.provider),
+            s.hearing_impaired,
+            -s.downloads,
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class SyncJob:
+    subtitle: str
+    state: SyncState
+    message: str
+
+
+def ffsubsync_path() -> str:
+    """O serviço não tem ~/.local/bin no PATH; o ffsubsync vem do `uv tool install ffsubsync`."""
+    found = shutil.which("ffsubsync") or Path.home() / ".local/bin/ffsubsync"
+    if not Path(found).exists():
+        raise AppError(HTTPStatus.NOT_FOUND, "o ffsubsync não está instalado (uv tool install ffsubsync)")
+    return str(found)
+
+
+def sync_summary(output: str) -> str:
+    offset = re.search(r"offset seconds:\s*(-?[\d.]+)", output)
+    scale = re.search(r"framerate scale factor:\s*([\d.]+)", output)
+    parts = []
+    if offset:
+        parts.append(f"atraso {float(offset.group(1)):+.1f} s")
+    if scale and abs(float(scale.group(1)) - 1.0) > 0.0005:
+        parts.append(f"velocidade x{float(scale.group(1)):.3f}")
+    return ", ".join(parts) or "já estava certa"
+
+
+def sync_failure(output: str) -> str:
+    errors = [
+        line.strip() for line in output.splitlines() if re.search(r"error|exception", line, re.IGNORECASE)
+    ]
+    if errors:
+        return f"o ffsubsync falhou: {errors[-1][:200]}"
+    return "o ffsubsync não conseguiu ler a legenda (vazia ou num formato estranho?)"
+
+
+@dataclass(frozen=True)
+class SavedSubtitle:
+    path: str
+    remaining: int
+
+
+class OpenSubtitles:
+    def __init__(self, config: SubtitlesConfig) -> None:
+        self._config = config
+        self._lock = threading.Lock()
+        self._token = ""
+        self._base = OPENSUBTITLES_API
+
+    def _request(self, url: str, payload: dict[str, Any] | None = None, auth: bool = False) -> dict[str, Any]:
+        if not self._config.configured:
+            raise AppError(
+                HTTPStatus.PRECONDITION_FAILED, f"falta configurar o OpenSubtitles em {CONFIG_PATH}"
+            )
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(url, data=data)
+        request.add_header("Api-Key", self._config.api_key)
+        request.add_header("User-Agent", USER_AGENT)
+        request.add_header("Accept", "application/json")
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        if auth:
+            request.add_header("Authorization", f"Bearer {self._token}")
+        try:
+            return _json_object(_fetch(request))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode(errors="replace")[:300]
+            if error.code == 406 or ("download" in url and error.code == 429):
+                raise AppError(
+                    HTTPStatus.TOO_MANY_REQUESTS, "acabaram os downloads de legendas de hoje"
+                ) from error
+            raise AppError(HTTPStatus.BAD_GATEWAY, f"OpenSubtitles deu {error.code}: {detail}") from error
+
+    def _login(self) -> None:
+        reply = self._request(
+            f"{OPENSUBTITLES_API}/login",
+            {"username": self._config.username, "password": self._config.password},
+        )
+        self._token = _str(reply.get("token"))
+        base = _str(reply.get("base_url"))
+        self._base = f"https://{base}/api/v1" if base else OPENSUBTITLES_API
+        if not self._token:
+            raise AppError(HTTPStatus.BAD_GATEWAY, "o OpenSubtitles não devolveu token (user/password?)")
+
+    def search(self, guess: VideoGuess, file_hash: str | None) -> list[Subtitle]:
+        params: dict[str, str] = {
+            "languages": ",".join(sorted(self._config.languages)),
+            "query": guess.title.lower(),
+        }
+        if file_hash:
+            params["moviehash"] = file_hash
+        if guess.season is not None and guess.episode is not None:
+            params["season_number"] = str(guess.season)
+            params["episode_number"] = str(guess.episode)
+            params["type"] = "episode"
+        elif guess.year is not None:
+            params["year"] = str(guess.year)
+        # a API pede parâmetros ordenados e em minúsculas (senão redireciona)
+        query = urllib.parse.urlencode(sorted(params.items()))
+        reply = self._request(f"{OPENSUBTITLES_API}/subtitles?{query}")
+        found = [Subtitle.from_json(item) for item in reply.get("data", []) if isinstance(item, dict)]
+        return [subtitle for subtitle in found if subtitle is not None]
+
+    def download(self, file_id: int) -> tuple[bytes, str, int]:
+        if file_id <= 0:
+            raise AppError(HTTPStatus.BAD_REQUEST, "file_id inválido")
+        with self._lock:
+            if not self._config.has_account:
+                reply = self._request(f"{self._base}/download", {"file_id": file_id})
+            else:
+                if not self._token:
+                    self._login()
+                try:
+                    reply = self._request(f"{self._base}/download", {"file_id": file_id}, auth=True)
+                except AppError as error:
+                    if error.status is not HTTPStatus.BAD_GATEWAY:
+                        raise
+                    self._login()
+                    reply = self._request(f"{self._base}/download", {"file_id": file_id}, auth=True)
+        link = _str(reply.get("link"))
+        if not link:
+            raise AppError(
+                HTTPStatus.BAD_GATEWAY, _str(reply.get("message")) or "o OpenSubtitles não deu link"
+            )
+        body = _fetch(urllib.request.Request(link, headers={"User-Agent": USER_AGENT}))
+        return body, _str(reply.get("file_name")), _int(reply.get("remaining"))
+
+
+SUBDL_LINK = re.compile(r"/subtitle/[\w.-]+\.zip")
+
+
+class SubDL:
+    """Segunda fonte de legendas (subdl.com). A pesquisa pede chave; o zip descarrega-se sem ela."""
+
+    def __init__(self, config: SubtitlesConfig) -> None:
+        self._config = config
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._config.subdl_key)
+
+    def search(self, guess: VideoGuess) -> list[Subtitle]:
+        if not self.configured:
+            return []
+        codes = [SUBDL_LANGUAGES[lang] for lang in self._config.languages if lang in SUBDL_LANGUAGES]
+        params: dict[str, str] = {
+            "api_key": self._config.subdl_key,
+            "film_name": guess.title,
+            "languages": ",".join(codes) or "EN",
+            "subs_per_page": "30",
+            "releases": "1",
+        }
+        if guess.season is not None and guess.episode is not None:
+            params |= {
+                "type": "tv",
+                "season_number": str(guess.season),
+                "episode_number": str(guess.episode),
+            }
+        else:
+            params["type"] = "movie"
+            if guess.year is not None:
+                params["year"] = str(guess.year)
+        request = urllib.request.Request(
+            f"{SUBDL_API}?{urllib.parse.urlencode(params)}", headers={"User-Agent": USER_AGENT}
+        )
+        try:
+            reply = _json_object(_fetch(request))
+        except urllib.error.HTTPError as error:
+            reply = _subdl_error(error)
+        if reply.get("status") is False:
+            reason = _str(reply.get("error"))
+            if reason in ("daily_limit", "api_download_limit_exceeded", "rate_limit"):
+                raise AppError(HTTPStatus.TOO_MANY_REQUESTS, "SubDL: acabaram as pesquisas de hoje")
+            if reason == "not_authorized":
+                raise AppError(HTTPStatus.PRECONDITION_FAILED, "SubDL: a chave não foi aceite")
+            raise AppError(HTTPStatus.BAD_GATEWAY, f"SubDL: {reason or 'recusou a pesquisa'}")
+        found = [Subtitle.from_subdl(item) for item in reply.get("subtitles", []) if isinstance(item, dict)]
+        return [subtitle for subtitle in found if subtitle is not None]
+
+    def download(self, link: str, guess: VideoGuess) -> tuple[bytes, str]:
+        if not SUBDL_LINK.fullmatch(link):
+            raise AppError(HTTPStatus.BAD_REQUEST, "link do SubDL inválido")
+        request = urllib.request.Request(f"{SUBDL_DOWNLOADS}{link}", headers={"User-Agent": USER_AGENT})
+        try:
+            archive = _fetch(request)
+        except urllib.error.HTTPError as error:
+            raise AppError(HTTPStatus.BAD_GATEWAY, f"SubDL deu {error.code} no download") from error
+        return pick_from_zip(archive, guess)
+
+
+def _subdl_error(error: urllib.error.HTTPError) -> dict[str, Any]:
+    """O SubDL responde com JSON também nos erros ({"status": false, "error": ...})."""
+    try:
+        return _json_object(error.read())
+    except (ValueError, AppError):
+        raise AppError(HTTPStatus.BAD_GATEWAY, f"SubDL deu {error.code}") from error
+
+
+def pick_from_zip(archive: bytes, guess: VideoGuess) -> tuple[bytes, str]:
+    """A legenda certa de um zip do SubDL: o episódio pedido num pack, senão a maior."""
+    import io
+
+    try:
+        bundle = zipfile.ZipFile(io.BytesIO(archive))
+    except zipfile.BadZipFile as error:
+        raise AppError(HTTPStatus.BAD_GATEWAY, "o SubDL não devolveu um zip") from error
+    with bundle:
+        members = [
+            info
+            for info in bundle.infolist()
+            if not info.is_dir()
+            and PurePosixPath(info.filename).suffix.lower() in SUBTITLE_EXTENSIONS
+            and info.file_size <= SUBTITLE_MAX_BYTES
+        ]
+        if guess.season is not None and guess.episode is not None:
+            episode = re.compile(
+                rf"(?<!\d)(s0*{guess.season}\W?e0*{guess.episode}|0*{guess.season}x0*{guess.episode})(?!\d)",
+                re.IGNORECASE,
+            )
+            matching = [info for info in members if episode.search(PurePosixPath(info.filename).name)]
+            members = matching or (members if len(members) == 1 else [])
+        if not members:
+            raise AppError(HTTPStatus.NOT_FOUND, "o zip do SubDL não tem a legenda deste vídeo")
+        chosen = max(members, key=lambda info: info.file_size)
+        body = bundle.read(chosen)
+    if len(body) > SUBTITLE_MAX_BYTES:
+        raise AppError(HTTPStatus.BAD_GATEWAY, "legenda grande demais")
+    return body, PurePosixPath(chosen.filename).name
+
+
+# ---------- faixas de legendas dentro do vídeo ----------
+
+
+@dataclass(frozen=True)
+class EmbeddedTrack:
+    stream: int
+    codec: str
+    language: str
+    title: str
+    text: bool
+    forced: bool
+    hearing_impaired: bool
+
+
+def embedded_tracks(video: Path) -> list[EmbeddedTrack]:
+    if shutil.which("ffprobe") is None:
+        raise AppError(HTTPStatus.NOT_FOUND, "o ffprobe (ffmpeg) não está instalado")
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "s",
+                "-of",
+                "json",
+                "-show_entries",
+                "stream=index,codec_name:stream_tags=language,title:stream_disposition=forced,hearing_impaired",
+                str(video),
+            ],
+            capture_output=True,
+            timeout=60,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise AppError(HTTPStatus.BAD_GATEWAY, "o ffprobe não conseguiu ler o vídeo") from error
+    tracks = []
+    for stream in _json_object(result.stdout).get("streams", []):
+        if not isinstance(stream, dict):
+            continue
+        raw_tags, raw_disposition = stream.get("tags"), stream.get("disposition")
+        tags: dict[str, Any] = raw_tags if isinstance(raw_tags, dict) else {}
+        disposition: dict[str, Any] = raw_disposition if isinstance(raw_disposition, dict) else {}
+        codec = _str(stream.get("codec_name"))
+        tracks.append(
+            EmbeddedTrack(
+                stream=_int(stream.get("index")),
+                codec=codec,
+                language=_str(tags.get("language")),
+                title=_str(tags.get("title")),
+                text=codec in TEXT_SUBTITLE_CODECS,
+                forced=disposition.get("forced") == 1,
+                hearing_impaired=disposition.get("hearing_impaired") == 1,
+            )
+        )
+    return tracks
+
+
+def extracted_name(video: Path, track: EmbeddedTrack) -> Path:
+    """Filme.en.srt; se já existir (outra faixa na mesma língua), Filme.en.<faixa>.srt."""
+    language = TRACK_LANGUAGES.get(track.language.lower(), "")
+    if not language and re.fullmatch(r"[a-z]{2}", track.language.lower()):
+        language = track.language.lower()
+    tag = language or "und"
+    if track.forced:
+        tag += ".forced"
+    extension = TEXT_SUBTITLE_CODECS[track.codec]
+    for name in (f"{video.stem}.{tag}{extension}", f"{video.stem}.{tag}.{track.stream}{extension}"):
+        if not (video.parent / name).exists():
+            return video.parent / name
+    raise AppError(HTTPStatus.CONFLICT, "essa faixa já foi extraída")
+
+
+def extract_track(video: Path, track: EmbeddedTrack, destination: Path) -> None:
+    """Tira a faixa do vídeo com o ffmpeg (sem API). Escreve num temporário e só depois muda o nome."""
+    if not track.text:
+        raise AppError(HTTPStatus.BAD_REQUEST, f"a faixa {track.codec} é imagem, não dá para passar a texto")
+    if shutil.which("ffmpeg") is None:
+        raise AppError(HTTPStatus.NOT_FOUND, "o ffmpeg não está instalado")
+    with tempfile.TemporaryDirectory(prefix="torstack-extract-") as folder:
+        output = Path(folder) / f"out{destination.suffix}"
+        try:
+            result = subprocess.run(
+                [
+                    "nice",
+                    "-n",
+                    "10",
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(video),
+                    "-map",
+                    f"0:{track.stream}",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=EXTRACT_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise AppError(HTTPStatus.GATEWAY_TIMEOUT, "o ffmpeg demorou demasiado") from error
+        if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
+            detail = result.stderr.strip().splitlines()[-1:] or ["sem texto"]
+            raise AppError(HTTPStatus.BAD_GATEWAY, f"o ffmpeg falhou: {detail[0][:200]}")
+        if destination.exists():
+            raise AppError(HTTPStatus.CONFLICT, "essa legenda já existe")
+        shutil.move(output, destination)
+
+
+def subtitle_path(video: Path, language: str, file_name: str) -> Path:
+    extension = Path(file_name).suffix.lower() or ".srt"
+    if extension not in SUBTITLE_EXTENSIONS:
+        extension = ".srt"
+    return video.with_name(f"{video.stem}.{language}{extension}")
+
+
+# ---------- biblioteca ----------
+
+# ficheiros que não podem ir para nomes de pastas/ficheiros
+_UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_SAMPLE = _token(r"sample")
+# vídeos maiores do que isto contam como filmes (um pack com vários fica por arrumar)
+FEATURE_SIZE = 300 * 1024 * 1024
+MOVE_WAIT = 120
+
+
+def clean_name(text: str) -> str:
+    text = _UNSAFE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    return text.title() if text.islower() else text
+
+
+@dataclass(frozen=True)
+class Rename:
+    old: str
+    new: str
+
+
+@dataclass(frozen=True)
+class Placement:
+    kind: MediaKind
+    title: str
+    location: Path
+    renames: tuple[Rename, ...]
+
+
+class NotPlaced(Exception):
+    """O torrent fica onde está; a mensagem diz porquê."""
+
+
+def _is_video(name: str) -> bool:
+    return PurePosixPath(name).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def _without_root(name: str) -> str:
+    parts = PurePosixPath(name).parts
+    return str(PurePosixPath(*parts[1:])) if len(parts) > 1 else name
+
+
+def _episode_name(series: str, guess: VideoGuess) -> str:
+    if guess.season is not None and guess.episode is not None:
+        return f"Temporada {guess.season}/{series} - S{guess.season:02d}E{guess.episode:02d}"
+    return f"{series} - {guess.episode:02d}"
+
+
+def plan_placement(torrent_name: str, files: list[TorrentFile], library: LibraryConfig) -> Placement:
+    """Para onde vai um torrent acabado e como se chamam os ficheiros lá (caminhos relativos)."""
+    videos = [f for f in files if _is_video(f.name) and not _SAMPLE.search(PurePosixPath(f.name).name)]
+    if not videos:
+        raise NotPlaced("não tem vídeos")
+    by_torrent = guess_video(torrent_name)
+    episodes = {f.name: guess_video(f.name) for f in videos}
+    episodes = {name: guess for name, guess in episodes.items() if guess.episode is not None}
+    stems: dict[str, str] = {}  # caminho antigo sem extensão -> novo
+    if episodes:
+        kind = MediaKind.SERIES
+        first = next(iter(episodes.values()))
+        # o nome do torrent costuma ter as maiúsculas certas; o do ficheiro serve para o anime solto
+        title = clean_name((by_torrent.title if by_torrent.is_series else "") or first.title)
+        location = library.series / title
+        seasons = {guess.season for guess in episodes.values()}
+        base = f"Temporada {seasons.pop()}" if len(seasons) == 1 and None not in seasons else ""
+        for name, guess in episodes.items():
+            stems[str(PurePosixPath(name).with_suffix(""))] = _episode_name(title, guess)
+    else:
+        if by_torrent.is_series:
+            raise NotPlaced("parece uma série mas não percebi os episódios")
+        features = [f for f in videos if f.size >= FEATURE_SIZE]
+        if len(features) > 1:
+            raise NotPlaced("tem vários filmes")
+        main = max(videos, key=lambda f: f.size)
+        guess = guess_video(main.name)
+        kind = MediaKind.MOVIE
+        name = clean_name(guess.title or by_torrent.title)
+        year = guess.year or by_torrent.year
+        title = f"{name} ({year})" if year else name
+        location = library.movies
+        base = title
+        stems[str(PurePosixPath(main.name).with_suffix(""))] = f"{title}/{title}"
+    renames = []
+    for item in files:
+        path = PurePosixPath(item.name)
+        new = ""
+        for old_stem, new_stem in stems.items():
+            # o vídeo e as legendas com o mesmo nome (Filme.mkv, Filme.en.srt)
+            if item.name.startswith(old_stem) and (
+                str(path.with_suffix("")) == old_stem
+                or (path.suffix.lower() in SUBTITLE_EXTENSIONS and item.name[len(old_stem)] == ".")
+            ):
+                new = new_stem + item.name[len(old_stem) :]
+                break
+        if not new:
+            rest = _without_root(item.name)
+            new = f"{base}/{rest}" if base else item.name
+        renames.append(Rename(old=item.name, new=new))
+    return Placement(kind=kind, title=title, location=location, renames=tuple(renames))
+
+
+def launch(argv: list[str]) -> None:
+    """Abre um programa gráfico fora do cgroup do serviço (morre só quando o fecham)."""
+    try:
+        subprocess.run(
+            ["systemd-run", "--user", "--collect", "--quiet", "--", *argv],
+            timeout=10,
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AppError(HTTPStatus.INTERNAL_SERVER_ERROR, f"não consegui abrir {argv[0]}: {error}") from error
+
+
+def notify(title: str, body: str) -> None:
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Torstack", "-i", "folder-download", title, body],
+            timeout=10,
+            check=False,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"notify-send falhou: {error}", flush=True)
+
+
+def prune_empty(folder: Path, stop: Path) -> None:
+    """Apaga as pastas vazias que sobram (rmdir nunca apaga pastas com coisas)."""
+    if not folder.is_relative_to(stop) or folder == stop or not folder.is_dir():
+        return
+    for path in sorted(folder.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if path.is_dir():
+            with contextlib.suppress(OSError):
+                path.rmdir()
+    with contextlib.suppress(OSError):
+        folder.rmdir()
+
+
+# ---------- aplicação ----------
+
+
+class App:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.qbit = Qbit(config.qbit)
+        self.subtitles = OpenSubtitles(config.subtitles)
+        self.subdl = SubDL(config.subtitles)
+        self.sync_jobs: dict[Path, SyncJob] = {}
+        self.sync_lock = threading.Lock()
+        # o portátil é fraco: um acerto de cada vez
+        self.sync_slot = threading.Semaphore(1)
+
+    def status(self) -> dict[str, Any]:
+        services = {}
+        for service in Service:
+            try:
+                with socket.create_connection(("127.0.0.1", service.value), timeout=0.5):
+                    services[service.name.lower()] = True
+            except OSError:
+                services[service.name.lower()] = False
+        return {"services": services, "subtitles": self.config.subtitles.any_provider}
+
+    def _video_path(self, torrent_hash: str, index: int) -> tuple[Path, TorrentFile]:
+        torrent = self.qbit.torrent(torrent_hash)
+        for item in self.qbit.files(torrent_hash):
+            if item.index == index:
+                path = (Path(torrent.save_path) / item.name).resolve()
+                if not path.is_relative_to(Path(torrent.save_path).resolve()):
+                    raise AppError(HTTPStatus.BAD_REQUEST, "caminho fora da pasta do torrent")
+                return path, item
+        raise AppError(HTTPStatus.NOT_FOUND, "ficheiro não encontrado no torrent")
+
+    def videos(self, torrent_hash: str) -> list[Video]:
+        torrent = self.qbit.torrent(torrent_hash)
+        videos = []
+        for item in self.qbit.files(torrent_hash):
+            if Path(item.name).suffix.lower() not in VIDEO_EXTENSIONS:
+                continue
+            path = Path(torrent.save_path) / item.name
+            existing = (
+                sorted(p.name for p in path.parent.glob(f"{glob_escape(path.stem)}.*"))
+                if path.parent.exists()
+                else []
+            )
+            videos.append(
+                Video(
+                    index=item.index,
+                    name=item.name,
+                    size=item.size,
+                    complete=item.progress >= 1.0,
+                    guess=guess_video(Path(item.name).name),
+                    subtitles=[name for name in existing if Path(name).suffix in SUBTITLE_EXTENSIONS],
+                    synced=[
+                        name[: -len(ORIGINAL_SUFFIX)]
+                        for name in existing
+                        if name.endswith(ORIGINAL_SUFFIX)
+                        and (path.parent / name[: -len(ORIGINAL_SUFFIX)]).exists()
+                    ],
+                )
+            )
+        videos.sort(key=lambda video: video.name)
+        return videos
+
+    def find_subtitles(self, torrent_hash: str, index: int) -> dict[str, Any]:
+        path, item = self._video_path(torrent_hash, index)
+        file_hash: str | None = None
+        if item.progress >= 1.0 and path.exists():
+            try:
+                file_hash = movie_hash(path)
+            except (OSError, ValueError):
+                file_hash = None
+        guess = guess_video(path.name)
+        searches: list[tuple[str, Callable[[], list[Subtitle]]]] = []
+        if self.config.subtitles.configured:
+            searches.append(("OpenSubtitles", lambda: self.subtitles.search(guess, file_hash)))
+        if self.subdl.configured:
+            searches.append(("SubDL", lambda: self.subdl.search(guess)))
+        if not searches:
+            raise AppError(HTTPStatus.PRECONDITION_FAILED, f"falta uma chave de legendas em {CONFIG_PATH}")
+        found: list[Subtitle] = []
+        errors: list[str] = []
+        # as duas fontes em paralelo; se uma falha, fica a outra
+        with ThreadPoolExecutor(max_workers=len(searches)) as pool:
+            futures = [(name, pool.submit(search)) for name, search in searches]
+            for name, future in futures:
+                try:
+                    found.extend(future.result())
+                except AppError as error:
+                    errors.append(
+                        error.message if error.message.startswith(name) else f"{name}: {error.message}"
+                    )
+                except (OSError, ValueError) as error:
+                    errors.append(f"{name}: {error}")
+        if errors and len(errors) == len(searches):
+            raise AppError(HTTPStatus.BAD_GATEWAY, " · ".join(errors))
+        return {
+            "guess": asdict(guess),
+            "hashed": file_hash is not None,
+            "subtitles": [
+                asdict(subtitle) for subtitle in rank_subtitles(found, self.config.subtitles.languages)
+            ],
+            "errors": errors,
+        }
+
+    def save_subtitle(
+        self, torrent_hash: str, index: int, provider: SubtitleProvider, file_id: str, language: str
+    ) -> SavedSubtitle:
+        path, _ = self._video_path(torrent_hash, index)
+        if not re.fullmatch(r"[a-z]{2}(-[a-z]{2})?", language.lower()):
+            raise AppError(HTTPStatus.BAD_REQUEST, "língua inválida")
+        match provider:
+            case SubtitleProvider.OPENSUBTITLES:
+                if not file_id.isdigit():
+                    raise AppError(HTTPStatus.BAD_REQUEST, "file_id inválido")
+                body, file_name, remaining = self.subtitles.download(int(file_id))
+            case SubtitleProvider.SUBDL:
+                body, file_name = self.subdl.download(file_id, guess_video(path.name))
+                remaining = -1
+        destination = subtitle_path(path, language, file_name)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(body)
+        return SavedSubtitle(path=str(destination), remaining=remaining)
+
+    def embedded(self, torrent_hash: str, index: int) -> list[EmbeddedTrack]:
+        video, item = self._video_path(torrent_hash, index)
+        if item.progress < 1.0 or not video.exists():
+            raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
+        return embedded_tracks(video)
+
+    def extract(self, torrent_hash: str, index: int, stream: int) -> Path:
+        """Grava uma faixa de legendas do vídeo ao lado dele. Não gasta chamadas à API."""
+        tracks = {track.stream: track for track in self.embedded(torrent_hash, index)}
+        track = tracks.get(stream)
+        if track is None:
+            raise AppError(HTTPStatus.NOT_FOUND, "essa faixa não existe no vídeo")
+        video, _ = self._video_path(torrent_hash, index)
+        destination = extracted_name(video, track)
+        # o portátil é fraco: não extrai enquanto acerta uma legenda
+        if not self.sync_slot.acquire(blocking=False):
+            raise AppError(HTTPStatus.CONFLICT, "está a acertar uma legenda; tenta quando acabar")
+        try:
+            extract_track(video, track, destination)
+        finally:
+            self.sync_slot.release()
+        return destination
+
+    def _subtitle_beside(self, video: Path, name: str) -> Path:
+        subtitle = video.parent / name
+        if (
+            Path(name).name != name
+            or not name.startswith(video.stem + ".")
+            or subtitle.suffix.lower() not in SUBTITLE_EXTENSIONS
+            or not subtitle.is_file()
+        ):
+            raise AppError(HTTPStatus.BAD_REQUEST, "legenda inválida")
+        if subtitle.suffix.lower() not in SYNCABLE_EXTENSIONS:
+            raise AppError(HTTPStatus.BAD_REQUEST, f"o ffsubsync não acerta legendas {subtitle.suffix}")
+        return subtitle
+
+    def sync_subtitle(self, torrent_hash: str, index: int, name: str) -> SyncJob:
+        """Acerta a legenda ao áudio do vídeo (ffsubsync) em segundo plano; a original fica em .orig."""
+        video, item = self._video_path(torrent_hash, index)
+        if item.progress < 1.0 or not video.exists():
+            raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
+        subtitle = self._subtitle_beside(video, name)
+        program = ffsubsync_path()
+        with self.sync_lock:
+            current = self.sync_jobs.get(subtitle)
+            if current and current.state in (SyncState.QUEUED, SyncState.RUNNING):
+                return current
+            job = SyncJob(subtitle=name, state=SyncState.QUEUED, message="à espera")
+            self.sync_jobs[subtitle] = job
+        threading.Thread(target=self._run_sync, args=(program, video, subtitle), daemon=True).start()
+        return job
+
+    def _set_sync(self, subtitle: Path, state: SyncState, message: str) -> None:
+        with self.sync_lock:
+            self.sync_jobs[subtitle] = SyncJob(subtitle=subtitle.name, state=state, message=message)
+
+    def _run_sync(self, program: str, video: Path, subtitle: Path) -> None:
+        with self.sync_slot:
+            self._set_sync(subtitle, SyncState.RUNNING, "a ouvir o áudio")
+            original = subtitle.with_name(subtitle.name + ORIGINAL_SUFFIX)
+            # volta a acertar sempre a partir da original, nunca de uma já acertada
+            source = original if original.exists() else subtitle
+            try:
+                with tempfile.TemporaryDirectory(prefix="torstack-sync-") as folder:
+                    # o ffsubsync escolhe o formato pela extensão (a .orig não tem nenhuma que ele conheça)
+                    given = Path(folder) / f"in{subtitle.suffix}"
+                    shutil.copyfile(source, given)
+                    output = Path(folder) / f"out{subtitle.suffix}"
+                    result = subprocess.run(
+                        ["nice", "-n", "10", program, str(video), "-i", str(given), "-o", str(output)],
+                        timeout=SYNC_TIMEOUT,
+                        capture_output=True,
+                        text=True,
+                        env={**os.environ, "COLUMNS": "300"},
+                    )
+                    if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
+                        self._set_sync(
+                            subtitle, SyncState.FAILED, sync_failure(result.stdout + result.stderr)
+                        )
+                        return
+                    if not original.exists():
+                        shutil.copy2(subtitle, original)
+                    shutil.move(output, subtitle)
+            except subprocess.TimeoutExpired:
+                self._set_sync(subtitle, SyncState.FAILED, "demorou mais de 15 minutos")
+                return
+            except OSError as error:
+                self._set_sync(subtitle, SyncState.FAILED, str(error))
+                return
+            summary = sync_summary(result.stdout + result.stderr)
+            print(f"legenda acertada: {subtitle.name} ({summary})", flush=True)
+            self._set_sync(subtitle, SyncState.DONE, summary)
+
+    def sync_jobs_for(self, torrent_hash: str, index: int) -> list[SyncJob]:
+        video, _ = self._video_path(torrent_hash, index)
+        with self.sync_lock:
+            return [
+                job
+                for path, job in self.sync_jobs.items()
+                if path.parent == video.parent and job.subtitle.startswith(video.stem + ".")
+            ]
+
+    def _wait(self, torrent_hash: str, done: Callable[[Torrent], bool]) -> Torrent:
+        deadline = time.monotonic() + MOVE_WAIT
+        while True:
+            torrent = self.qbit.torrent(torrent_hash)
+            if done(torrent):
+                return torrent
+            if time.monotonic() > deadline:
+                raise NotPlaced("o qBittorrent demorou demasiado a mexer nos ficheiros")
+            time.sleep(1)
+
+    def organise(self, torrent: Torrent) -> Placement:
+        """Muda os ficheiros de um torrent acabado para a biblioteca, com nomes limpos."""
+        library = self.config.library
+        default = self.qbit.default_save_path()
+        old_root = Path(torrent.save_path)
+        if old_root.resolve() != default.resolve():
+            raise NotPlaced("já não está na pasta de downloads")
+        files = self.qbit.files(torrent.hash)
+        placement = plan_placement(torrent.name, files, library)
+        for rename in placement.renames:
+            target = placement.location / rename.new
+            if target.exists() and rename.old != rename.new:
+                raise NotPlaced(f"já existe {target}")
+        # legendas que a app gravou ao lado dos vídeos (não são do torrent): vão atrás deles
+        known = {item.name for item in files}
+        extras: list[tuple[Path, str]] = []
+        for rename in placement.renames:
+            old = PurePosixPath(rename.old)
+            if old.suffix.lower() not in VIDEO_EXTENSIONS or old.with_suffix("") == PurePosixPath(rename.new):
+                continue
+            folder = old_root / old.parent
+            for found in folder.glob(f"{glob_escape(old.stem)}.*"):
+                relative = str(PurePosixPath(old.parent) / found.name)
+                if travels_with_video(found.name) and relative not in known:
+                    new_stem = str(PurePosixPath(rename.new).with_suffix(""))
+                    extras.append((found, new_stem + found.name[len(old.stem) :]))
+        for rename in placement.renames:
+            if rename.old != rename.new:
+                self.qbit.rename_file(torrent.hash, rename.old, rename.new)
+        wanted = {rename.new for rename in placement.renames}
+        deadline = time.monotonic() + MOVE_WAIT
+        while {item.name for item in self.qbit.files(torrent.hash)} != wanted:
+            if time.monotonic() > deadline:
+                raise NotPlaced("o qBittorrent não mudou os nomes a tempo")
+            time.sleep(0.5)
+        placement.location.mkdir(parents=True, exist_ok=True)
+        self.qbit.set_location(torrent.hash, placement.location)
+        self._wait(
+            torrent.hash,
+            lambda t: t.state != "moving" and Path(t.save_path).resolve() == placement.location.resolve(),
+        )
+        for source, new in extras:
+            target = placement.location / new
+            if source.exists() and not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(source, target)
+        # a pasta antiga do torrent fica vazia (ou só com o que já lá estava)
+        for rename in placement.renames:
+            top = PurePosixPath(rename.old).parts
+            if len(top) > 1:
+                prune_empty(old_root / top[0], old_root)
+        return placement
+
+    def finished(self, torrent: Torrent) -> None:
+        library = self.config.library
+        where = ""
+        if library.enabled:
+            try:
+                placement = self.organise(torrent)
+                folder = placement.location
+                if placement.kind is MediaKind.MOVIE:
+                    folder = folder / placement.title
+                where = f"Arrumado em {folder}"
+            except NotPlaced as reason:
+                where = f"Ficou em Downloads: {reason}"
+            except AppError as error:
+                where = f"Ficou em Downloads: {error.message}"
+        print(f"acabou: {torrent.name} ({where or 'sem arrumação'})", flush=True)
+        if library.notify:
+            notify("Download acabado", f"{torrent.name}\n{where}".strip())
+
+    def play(self, torrent_hash: str, index: int | None) -> str:
+        if shutil.which("mpv") is None:
+            raise AppError(HTTPStatus.NOT_FOUND, "o mpv não está instalado")
+        videos = self.videos(torrent_hash)
+        if not videos:
+            raise AppError(HTTPStatus.NOT_FOUND, "o torrent não tem vídeos")
+        found = (
+            max(videos, key=lambda v: v.size)
+            if index is None
+            else next((v for v in videos if v.index == index), None)
+        )
+        if found is None:
+            raise AppError(HTTPStatus.NOT_FOUND, "vídeo não encontrado")
+        video = found
+        if not video.complete:
+            raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
+        path, _ = self._video_path(torrent_hash, video.index)
+        argv = ["mpv", "--force-window=immediate"]
+        if subtitle := self.preferred_subtitle(path):
+            argv.append(f"--sub-file={subtitle}")
+        launch([*argv, "--", str(path)])
+        return path.name
+
+    def preferred_subtitle(self, video: Path) -> Path | None:
+        """A legenda ao lado do vídeo na ordem das línguas (Filme.pt-pt.srt antes de Filme.en.srt)."""
+        found = [
+            p
+            for p in video.parent.glob(f"{glob_escape(video.stem)}.*")
+            if p.suffix.lower() in SUBTITLE_EXTENSIONS
+        ]
+        order = {language: rank for rank, language in enumerate(self.config.subtitles.languages)}
+
+        def rank(path: Path) -> int:
+            language = path.name[len(video.stem) + 1 : -len(path.suffix)].lower()
+            return order.get(language, len(order))
+
+        return min(found, key=lambda p: (rank(p), p.name)) if found else None
+
+    def open_folder(self, torrent_hash: str) -> str:
+        torrent = self.qbit.torrent(torrent_hash)
+        content = Path(torrent.content_path)
+        folder = content if content.is_dir() else content.parent
+        if not folder.is_dir():
+            raise AppError(HTTPStatus.NOT_FOUND, "a pasta ainda não existe")
+        launch(["xdg-open", str(folder)])
+        return str(folder)
+
+
+class Watcher(threading.Thread):
+    """Vê de 10 em 10 s quais torrents acabaram (só os que viu a meio) e trata deles."""
+
+    def __init__(self, app: App) -> None:
+        super().__init__(name="watcher", daemon=True)
+        self.app = app
+        self.pending: set[str] = set()
+        self.limits_applied = False
+
+    def apply_limits(self) -> None:
+        library = self.app.config.library
+        if library.max_ratio <= 0:
+            return
+        self.app.qbit.set_preferences(
+            {
+                "max_ratio_enabled": True,
+                "max_ratio": library.max_ratio,
+                "max_seeding_time_enabled": library.max_seeding_minutes > 0,
+                "max_seeding_time": library.max_seeding_minutes,
+                "max_ratio_act": 0,  # parar o torrent (os ficheiros ficam)
+            }
+        )
+
+    def tick(self) -> None:
+        if not self.limits_applied:
+            self.apply_limits()
+            self.limits_applied = True
+        for torrent in self.app.qbit.torrents():
+            if torrent.progress < 1.0:
+                self.pending.add(torrent.hash)
+            elif torrent.hash in self.pending and torrent.state in SETTLED_STATES:
+                self.pending.discard(torrent.hash)
+                self.app.finished(torrent)
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.tick()
+            except (AppError, OSError, ValueError) as error:
+                message = error.message if isinstance(error, AppError) else str(error)
+                print(f"vigia: {message}", flush=True)
+            time.sleep(WATCH_EVERY)
+
+
+def travels_with_video(name: str) -> bool:
+    """Legendas e as originais guardadas pelo acerto (Filme.pt-PT.srt.orig) mudam-se com o vídeo."""
+    base = name.removesuffix(ORIGINAL_SUFFIX)
+    return Path(base).suffix.lower() in SUBTITLE_EXTENSIONS
+
+
+def glob_escape(text: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", text)
+
+
+def _plain(value: object) -> object:
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"não sei mandar {type(value).__name__} em JSON")
+
+
+ALLOWED_HOSTS = frozenset({f"127.0.0.1:{PORT}", f"localhost:{PORT}"})
+
+
+class Handler(BaseHTTPRequestHandler):
+    app: App
+    server_version = "torstack"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, value: object, status: HTTPStatus = HTTPStatus.OK) -> None:
+        body = json.dumps(value, ensure_ascii=False, default=_plain).encode()
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def _guard(self) -> None:
+        # contra DNS rebinding e pedidos de outras origens
+        if self.headers.get("Host") not in ALLOWED_HOSTS:
+            raise AppError(HTTPStatus.FORBIDDEN, "host não permitido")
+        origin = self.headers.get("Origin")
+        if self.command == "POST":
+            if origin is not None and urllib.parse.urlsplit(origin).netloc not in ALLOWED_HOSTS:
+                raise AppError(HTTPStatus.FORBIDDEN, "origem não permitida")
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                raise AppError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "esperava JSON")
+
+    def _body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 16384:
+            raise AppError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "pedido grande demais")
+        value = json.loads(self.rfile.read(length) or b"{}")
+        if not isinstance(value, dict):
+            raise AppError(HTTPStatus.BAD_REQUEST, "esperava um objeto JSON")
+        return value
+
+    def _handle(self) -> None:
+        try:
+            self._guard()
+            url = urllib.parse.urlsplit(self.path)
+            params = {key: values[0] for key, values in urllib.parse.parse_qs(url.query).items()}
+            self._route(url.path, params)
+        except AppError as error:
+            self._json({"error": error.message}, error.status)
+        except (ValueError, KeyError, json.JSONDecodeError) as error:
+            self._json({"error": f"pedido inválido: {error}"}, HTTPStatus.BAD_REQUEST)
+
+    def _route(self, path: str, params: dict[str, str]) -> None:
+        app = self.app
+        match (self.command, path):
+            case ("GET", "/"):
+                self._send(HTTPStatus.OK, PAGE.read_bytes(), "text/html; charset=utf-8")
+            case ("GET", "/api/status"):
+                self._json(app.status())
+            case ("GET", "/api/search"):
+                query = params.get("q", "").strip()
+                if not query:
+                    raise AppError(HTTPStatus.BAD_REQUEST, "pesquisa vazia")
+                category = Category[params.get("cat", "ALL")]
+                self._json(asdict(search(app.config, query, category, params.get("indexer", ""))))
+            case ("GET", "/api/indexers"):
+                self._json(indexers())
+            case ("POST", "/api/add"):
+                link = _str(self._body().get("link"))
+                if not link.startswith(("magnet:", "http://127.0.0.1:9117/", "http://localhost:9117/")):
+                    raise AppError(HTTPStatus.BAD_REQUEST, "link inválido")
+                app.qbit.add(link)
+                self._json({"ok": True})
+            case ("GET", "/api/torrents"):
+                self._json([asdict(torrent) for torrent in app.qbit.torrents()])
+            case ("POST", "/api/torrent"):
+                body = self._body()
+                app.qbit.act(_str(body.get("hash")), TorrentAction(_str(body.get("action"))))
+                self._json({"ok": True})
+            case ("GET", "/api/videos"):
+                self._json([asdict(video) for video in app.videos(params["hash"])])
+            case ("GET", "/api/subtitles"):
+                self._json(app.find_subtitles(params["hash"], int(params["index"])))
+            case ("POST", "/api/subtitles"):
+                body = self._body()
+                try:
+                    provider = SubtitleProvider(_str(body.get("provider")) or "opensubtitles")
+                except ValueError as error:
+                    raise AppError(HTTPStatus.BAD_REQUEST, "fonte de legendas inválida") from error
+                saved = app.save_subtitle(
+                    _str(body.get("hash")),
+                    _int(body.get("index")),
+                    provider,
+                    str(body.get("file_id", "")),
+                    _str(body.get("language")),
+                )
+                self._json(asdict(saved))
+            case ("GET", "/api/embedded"):
+                self._json([asdict(track) for track in app.embedded(params["hash"], int(params["index"]))])
+            case ("POST", "/api/embedded"):
+                body = self._body()
+                saved_path = app.extract(
+                    _str(body.get("hash")), _int(body.get("index")), _int(body.get("stream"))
+                )
+                self._json({"ok": True, "name": saved_path.name})
+            case ("POST", "/api/subsync"):
+                body = self._body()
+                job = app.sync_subtitle(
+                    _str(body.get("hash")), _int(body.get("index")), _str(body.get("subtitle"))
+                )
+                self._json(asdict(job))
+            case ("GET", "/api/subsync"):
+                self._json([asdict(job) for job in app.sync_jobs_for(params["hash"], int(params["index"]))])
+            case ("POST", "/api/play"):
+                body = self._body()
+                index = body.get("index")
+                name = app.play(_str(body.get("hash")), None if index is None else _int(index))
+                self._json({"ok": True, "name": name})
+            case ("POST", "/api/open"):
+                self._json({"ok": True, "folder": app.open_folder(_str(self._body().get("hash")))})
+            case _:
+                raise AppError(HTTPStatus.NOT_FOUND, "não existe")
+
+    def do_GET(self) -> None:
+        self._handle()
+
+    def do_POST(self) -> None:
+        self._handle()
+
+
+def main() -> None:
+    app = App(Config.load())
+    Handler.app = app
+    Watcher(app).start()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"torstack em http://localhost:{PORT}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

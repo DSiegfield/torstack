@@ -1,0 +1,37 @@
+# Copiar para ~/.config/torstack/app.toml (chmod 600). Tudo é opcional.
+
+[qbittorrent]
+url = "http://127.0.0.1:8080"
+username = "admin"
+password = "adminadmin"
+
+[jackett]
+url = "http://127.0.0.1:9117"
+# api_key: lido de ~/.config/Jackett/ServerConfig.json se faltar
+
+[opensubtitles]
+# Chave em opensubtitles.com > Profile > API consumers. A conta (username/password)
+# é opcional: sem ela há menos downloads por dia.
+api_key = ""
+username = ""
+password = ""
+languages = ["pt-pt", "pt-br", "en"]
+
+[subdl]
+# 2.ª fonte, usada em paralelo com o OpenSubtitles (e quando este gasta os
+# downloads do dia). Chave grátis em subdl.com > conta > API key.
+api_key = ""
+
+[library]
+# Quando um download acaba, move-o para Filmes/<Título (ano)> ou
+# Séries/<Série>/Temporada N. Só organiza o que a app viu a descarregar
+# (torrents que já estavam completos ficam onde estão). Se o destino já
+# existir, o torrent fica em Downloads.
+enabled = true
+movies = "~/Videos/Filmes"
+series = "~/Videos/Séries"
+notify = true          # notify-send quando um download acaba
+# Limites de seeding aplicados ao qBittorrent ao arrancar (pára o seeding
+# ao chegar ao primeiro). max_ratio = 0 desliga os limites.
+max_ratio = 2.0
+max_seeding_minutes = 10080   # 7 dias

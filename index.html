@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Torstack</title>
+<style>
+  :root {
+    --bg: #111318; --panel: #1a1d24; --panel-2: #22262f; --line: #2e333d;
+    --text: #e6e8ec; --muted: #8b93a1; --accent: #7aa2f7; --good: #9ece6a;
+    --warn: #e0af68; --bad: #f7768e; --radius: 8px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 60px; }
+  header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+  h2 { font-size: 15px; margin: 28px 0 10px; color: var(--muted); font-weight: 600;
+    text-transform: uppercase; letter-spacing: .8px; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pill { font-size: 12px; padding: 2px 10px; border-radius: 99px; background: var(--panel-2); color: var(--muted); }
+  .pill::before { content: "●"; margin-right: 6px; }
+  .pill.up::before { color: var(--good); }
+  .pill.down::before { color: var(--bad); }
+  form.search { display: flex; gap: 8px; flex-wrap: wrap; }
+  input, select, button { font: inherit; color: var(--text); background: var(--panel);
+    border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; }
+  input[type=search] { flex: 1 1 260px; }
+  input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button { cursor: pointer; background: var(--panel-2); }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #0d1017; border-color: var(--accent); font-weight: 600; }
+  button.small { padding: 4px 10px; font-size: 13px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .note { color: var(--muted); font-size: 13px; margin: 8px 0; }
+  .note.bad { color: var(--bad); }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { background: var(--panel); color: var(--muted); font-weight: 600; font-size: 12px;
+    position: sticky; top: 0; cursor: pointer; user-select: none; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: var(--panel); }
+  td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td.title { word-break: break-word; min-width: 260px; }
+  td.title small { color: var(--muted); display: block; }
+  .seed { color: var(--good); } .seed.low { color: var(--warn); } .seed.none { color: var(--bad); }
+  .cards { display: grid; gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; }
+  .card .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .card .name { flex: 1 1 300px; word-break: break-word; font-weight: 500; }
+  .card .meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; background: var(--panel-2); border-radius: 99px; overflow: hidden; margin: 8px 0 6px; }
+  .bar > div { height: 100%; background: var(--accent); }
+  .bar.done > div { background: var(--good); }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: var(--radius); width: min(820px, calc(100vw - 32px)); padding: 18px; }
+  dialog::backdrop { background: rgb(0 0 0 / .6); }
+  dialog h3 { margin: 0 0 10px; font-size: 16px; }
+  .lang { font-size: 12px; padding: 1px 7px; border-radius: 4px; background: var(--panel-2); }
+  .badges { display: inline-flex; gap: 4px; flex-wrap: wrap; margin-left: 6px; vertical-align: 1px; }
+  .badge { font-size: 11px; padding: 0 6px; border-radius: 4px; background: var(--panel-2); color: var(--muted);
+    border: 1px solid var(--line); white-space: nowrap; }
+  .badge.res { color: var(--accent); border-color: rgb(122 162 247 / .4); }
+  .badge.hdr { color: var(--warn); border-color: rgb(224 175 104 / .4); }
+  .badge.cam { color: var(--bad); border-color: rgb(247 118 142 / .5); }
+  .badge.sync { color: var(--good); border-color: rgb(158 206 106 / .5); }
+  .filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 4px 0 10px; }
+  .filters select { padding: 4px 8px; font-size: 13px; }
+  .chip { font-size: 12px; padding: 3px 10px; border-radius: 99px; }
+  .chip[aria-pressed=true] { background: var(--accent); color: #0d1017; border-color: var(--accent); }
+  .filters label { color: var(--muted); font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
+  .filters input[type=checkbox] { accent-color: var(--accent); margin: 0; }
+  .note.warn { color: var(--warn); }
+  .videos { display: grid; gap: 6px; margin: 10px 0 0; }
+  .videos button { text-align: left; }
+  #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--panel-2);
+    border: 1px solid var(--line); padding: 10px 16px; border-radius: var(--radius); display: none; max-width: calc(100vw - 32px); }
+  #toast.bad { border-color: var(--bad); }
+  .empty { color: var(--muted); padding: 16px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Torstack</h1>
+    <div class="pills" id="pills"></div>
+  </header>
+
+  <form class="search" id="search-form">
+    <input type="search" id="q" placeholder="Pesquisar torrents…" autofocus autocomplete="off">
+    <select id="cat" aria-label="Categoria">
+      <option value="ALL">Tudo</option>
+      <option value="MOVIES">Filmes</option>
+      <option value="TV">Séries</option>
+      <option value="ANIME">Anime</option>
+      <option value="MUSIC">Música</option>
+      <option value="BOOKS">Livros</option>
+      <option value="SOFTWARE">Software</option>
+    </select>
+    <button class="primary" type="submit">Pesquisar</button>
+  </form>
+  <p class="note" id="search-note"></p>
+  <div class="filters" id="filters" hidden>
+    <select id="f-res" aria-label="Resolução">
+      <option value="">Todas as resoluções</option>
+      <option value="2160p">2160p</option>
+      <option value="1080p">1080p</option>
+      <option value="720p">720p</option>
+      <option value="SD">SD</option>
+    </select>
+    <span id="f-tags"></span>
+    <label><input type="checkbox" id="f-cam"> esconder CAM</label>
+    <label><input type="checkbox" id="f-dead"> mostrar 0 seeders</label>
+  </div>
+  <div class="table-wrap" id="results-wrap" hidden>
+    <table>
+      <thead><tr>
+        <th data-sort="title">Nome</th>
+        <th data-sort="size">Tamanho</th>
+        <th data-sort="seeders" title="Seeders / leechers">S / L</th>
+        <th data-sort="published">Data</th>
+        <th></th>
+      </tr></thead>
+      <tbody id="results"></tbody>
+    </table>
+  </div>
+
+  <h2>Downloads</h2>
+  <div class="cards" id="torrents"><div class="empty">A carregar…</div></div>
+</main>
+
+<dialog id="subs">
+  <h3>Legendas</h3>
+  <p class="note" id="subs-video-note"></p>
+  <div class="row" style="display:flex;gap:8px;flex-wrap:wrap">
+    <select id="subs-video" style="flex:1 1 300px" aria-label="Ficheiro de vídeo"></select>
+    <button id="subs-search" class="primary">Procurar</button>
+  </div>
+  <div id="subs-have" hidden>
+    <h4 style="margin:14px 0 4px">Legendas deste vídeo</h4>
+    <p class="note" style="margin-top:0">Se a legenda vem adiantada ou atrasada, “Acertar ao áudio” alinha-a com as falas do vídeo (ffsubsync, leva ~1 min). A original fica guardada ao lado.</p>
+    <div class="table-wrap"><table><tbody id="subs-have-list"></tbody></table></div>
+  </div>
+  <div id="subs-inside" hidden>
+    <h4 style="margin:14px 0 4px">Legendas dentro do vídeo</h4>
+    <p class="note" style="margin-top:0">Vêm no próprio ficheiro: extrair não gasta pedidos às APIs.</p>
+    <div class="table-wrap"><table><tbody id="subs-inside-list"></tbody></table></div>
+  </div>
+  <p class="note" id="subs-note"></p>
+  <div class="table-wrap" id="subs-wrap" hidden>
+    <table>
+      <thead><tr><th>Língua</th><th>Versão</th><th>Fonte</th><th>Downloads</th><th></th></tr></thead>
+      <tbody id="subs-list"></tbody>
+    </table>
+  </div>
+  <p style="text-align:right;margin:14px 0 0"><button id="subs-close">Fechar</button></p>
+</dialog>
+
+<dialog id="play">
+  <h3>Ver</h3>
+  <p class="note" id="play-note"></p>
+  <div class="videos" id="play-list"></div>
+  <p style="text-align:right;margin:14px 0 0"><button id="play-close">Fechar</button></p>
+</dialog>
+
+<div id="toast" role="status"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const SERVICE_NAMES = {qbittorrent: "qBittorrent", jackett: "Jackett", byparr: "Byparr"};
+const STATES = {
+  downloading: "a descarregar", forcedDL: "a descarregar", metaDL: "a obter metadados", forcedMetaDL: "a obter metadados",
+  stalledDL: "à espera de peers", queuedDL: "em fila", checkingDL: "a verificar", checkingUP: "a verificar",
+  uploading: "a partilhar", forcedUP: "a partilhar", stalledUP: "completo", queuedUP: "completo",
+  stoppedDL: "parado", stoppedUP: "completo (parado)", pausedDL: "parado", pausedUP: "completo (parado)",
+  error: "erro", missingFiles: "ficheiros em falta", moving: "a mover", checkingResumeData: "a verificar",
+};
+let subsAvailable = false;
+let results = [];
+let sortKey = "seeders", sortDir = -1;
+const FILTER_TAGS = ["x265", "AV1", "HDR", "DV", "REMUX"];
+const filters = {resolution: "", tags: new Set(), hideCam: true, showDead: false};
+
+function size(bytes) {
+  if (!bytes) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, n = bytes;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(n < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
+}
+function ago(iso) {
+  const t = Date.parse(iso);
+  if (!t || t < 86400000) return "—";
+  const days = Math.floor((Date.now() - t) / 86400000);
+  if (days < 1) return "hoje";
+  if (days < 30) return `${days} d`;
+  if (days < 365) return `${Math.floor(days / 30)} m`;
+  return `${Math.floor(days / 365)} a`;
+}
+function eta(s) {
+  if (!s || s >= 8640000) return "";
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+}
+let toastTimer = 0;
+function toast(text, bad = false) {
+  const el = $("toast");
+  el.textContent = text; el.className = bad ? "bad" : ""; el.style.display = "block";
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.display = "none", bad ? 7000 : 3500);
+}
+async function api(path, body) {
+  const options = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({error: `erro ${response.status}`}));
+  if (!response.ok) throw Object.assign(new Error(data.error || `erro ${response.status}`), {status: response.status});
+  return data;
+}
+
+async function refreshStatus() {
+  try {
+    const s = await api("/api/status");
+    subsAvailable = s.subtitles;
+    $("pills").innerHTML = Object.entries(s.services)
+      .map(([k, up]) => `<span class="pill ${up ? "up" : "down"}">${SERVICE_NAMES[k] || k}</span>`).join("")
+      + `<span class="pill ${s.subtitles ? "up" : "down"}" title="${s.subtitles ? "" : "Falta configurar ~/.config/torstack/app.toml"}">Legendas</span>`;
+  } catch { /* a própria app caiu: o resto da página mostra o erro */ }
+}
+
+function badges(r) {
+  const out = [];
+  if (r.resolution) out.push(`<span class="badge res">${esc(r.resolution)}</span>`);
+  for (const tag of r.tags) {
+    const kind = tag === "CAM" ? "cam" : tag === "HDR" || tag === "DV" ? "hdr" : "";
+    out.push(`<span class="badge ${kind}">${esc(tag)}</span>`);
+  }
+  return out.length ? `<span class="badges">${out.join("")}</span>` : "";
+}
+
+function visible(r) {
+  if (!filters.showDead && r.seeders === 0) return false;
+  if (filters.resolution && r.resolution !== filters.resolution) return false;
+  if (filters.hideCam && r.tags.includes("CAM")) return false;
+  for (const tag of filters.tags) if (!r.tags.includes(tag)) return false;
+  return true;
+}
+
+// O mesmo torrent vem muitas vezes de vários indexers: junta pelo infohash e fica o que tem mais seeders.
+function merge(incoming) {
+  for (const r of incoming) {
+    const key = r.infohash || r.link;
+    const same = results.find((x) => (x.infohash || x.link) === key);
+    if (!same) { results.push({...r, trackers: [r.tracker]}); continue; }
+    if (!same.trackers.includes(r.tracker)) same.trackers.push(r.tracker);
+    if (r.seeders > same.seeders) Object.assign(same, {...r, trackers: same.trackers});
+  }
+}
+
+function renderResults() {
+  const sorted = results.filter(visible).sort((a, b) => {
+    const x = a[sortKey], y = b[sortKey];
+    return (typeof x === "string" ? x.localeCompare(y) : x - y) * sortDir;
+  });
+  $("results").innerHTML = sorted.map((r, i) => {
+    const seedClass = r.seeders === 0 ? "none" : r.seeders < 5 ? "low" : "";
+    return `<tr>
+      <td class="title">${esc(r.title)}${badges(r)}<small>${esc(r.trackers.join(", "))}${r.category ? " · " + esc(r.category) : ""}</small></td>
+      <td class="num">${size(r.size)}</td>
+      <td class="num"><span class="seed ${seedClass}">${r.seeders}</span> / ${r.peers}</td>
+      <td class="num">${ago(r.published)}</td>
+      <td><button class="small" data-add="${results.indexOf(r)}">Download</button></td>
+    </tr>`;
+  }).join("");
+  return sorted.length;
+}
+
+let searchRun = 0;
+let searchStatus = () => {};
+
+$("f-tags").innerHTML = FILTER_TAGS.map((t) => `<button type="button" class="chip small" data-tag="${t}" aria-pressed="false">${t}</button>`).join(" ");
+$("f-tags").addEventListener("click", (event) => {
+  const chip = event.target.closest("button[data-tag]");
+  if (!chip) return;
+  const on = !filters.tags.has(chip.dataset.tag);
+  on ? filters.tags.add(chip.dataset.tag) : filters.tags.delete(chip.dataset.tag);
+  chip.setAttribute("aria-pressed", String(on));
+  searchStatus();
+});
+$("f-res").addEventListener("change", () => { filters.resolution = $("f-res").value; searchStatus(); });
+$("f-cam").checked = filters.hideCam;
+$("f-cam").addEventListener("change", () => { filters.hideCam = $("f-cam").checked; searchStatus(); });
+$("f-dead").addEventListener("change", () => { filters.showDead = $("f-dead").checked; searchStatus(); });
+
+// Um pedido por indexer, em paralelo: os rápidos aparecem logo, os que passam pela Cloudflare chegam depois.
+$("search-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const q = $("q").value.trim();
+  if (!q) return;
+  const run = ++searchRun;
+  const note = $("search-note");
+  note.className = "note"; note.textContent = "A pesquisar…";
+  results = []; sortKey = "seeders"; sortDir = -1;
+  renderResults();
+  $("results-wrap").hidden = true;
+  let indexers;
+  try {
+    indexers = await api("/api/indexers");
+  } catch (error) {
+    note.className = "note bad"; note.textContent = error.message; return;
+  }
+  const waiting = new Set(indexers);
+  const failed = [];
+  const update = () => {
+    if (run !== searchRun) return;
+    const shown = renderResults();
+    $("results-wrap").hidden = shown === 0;
+    $("filters").hidden = results.length === 0;
+    let text = `${shown} resultados`;
+    if (shown < results.length) text += ` (${results.length - shown} escondidos pelos filtros)`;
+    if (waiting.size) text += ` · à espera de: ${[...waiting].join(", ")} (os que passam pela Cloudflare demoram 1-3 min)`;
+    if (failed.length) text += ` · sem resposta de: ${failed.join(", ")}`;
+    note.textContent = text;
+  };
+  searchStatus = update;
+  update();
+  await Promise.all(indexers.map(async (indexer) => {
+    try {
+      const data = await api(`/api/search?q=${encodeURIComponent(q)}&cat=${$("cat").value}&indexer=${indexer}`);
+      if (run !== searchRun) return;
+      merge(data.results);
+      failed.push(...data.failures.map((f) => f.name));
+    } catch (error) {
+      if (run === searchRun) failed.push(indexer);
+    }
+    waiting.delete(indexer);
+    update();
+  }));
+});
+
+document.querySelector("#results-wrap thead").addEventListener("click", (event) => {
+  const key = event.target.dataset.sort;
+  if (!key) return;
+  sortDir = key === sortKey ? -sortDir : (key === "title" ? 1 : -1);
+  sortKey = key;
+  renderResults();
+});
+
+$("results").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-add]");
+  if (!button) return;
+  const r = results[Number(button.dataset.add)];
+  button.disabled = true;
+  try {
+    await api("/api/add", {link: r.link});
+    button.textContent = "Adicionado";
+    toast(`A descarregar: ${r.title}`);
+    refreshTorrents();
+  } catch (error) {
+    button.disabled = false;
+    toast(error.message, true);
+  }
+});
+
+async function refreshTorrents() {
+  const box = $("torrents");
+  let list;
+  try { list = await api("/api/torrents"); }
+  catch (error) { box.innerHTML = `<div class="empty">${esc(error.message)}</div>`; return; }
+  if (list.length === 0) { box.innerHTML = `<div class="empty">Sem downloads.</div>`; return; }
+  box.innerHTML = list.map((t) => {
+    const pct = Math.floor(t.progress * 1000) / 10;
+    const done = t.progress >= 1;
+    const stopped = t.state.startsWith("stopped") || t.state.startsWith("paused");
+    const speed = t.download_speed ? `↓ ${size(t.download_speed)}/s` : "";
+    return `<div class="card">
+      <div class="row">
+        <div class="name">${esc(t.name)}</div>
+        <button class="small" data-act="${stopped ? "start" : "stop"}" data-hash="${t.hash}">${stopped ? "Retomar" : "Parar"}</button>
+        <button class="small" data-play="${t.hash}" data-name="${esc(t.name)}"${t.progress > 0 ? "" : " disabled"}>Ver</button>
+        <button class="small" data-open="${t.hash}">Abrir pasta</button>
+        <button class="small" data-subs="${t.hash}" data-name="${esc(t.name)}">Legendas</button>
+        <button class="small" data-act="delete" data-hash="${t.hash}" title="Tira da lista; os ficheiros ficam">Remover</button>
+      </div>
+      <div class="bar ${done ? "done" : ""}"><div style="width:${pct}%"></div></div>
+      <div class="meta">${pct}% de ${size(t.size)} · ${STATES[t.state] || t.state}${speed ? " · " + speed : ""}${eta(t.eta) && !done ? " · faltam " + eta(t.eta) : ""}${!done ? " · " + t.seeders + " seeders" : ""}</div>
+    </div>`;
+  }).join("");
+}
+
+$("torrents").addEventListener("click", async (event) => {
+  const act = event.target.closest("button[data-act]");
+  if (act) {
+    if (act.dataset.act === "delete" && !confirm("Remover da lista? Os ficheiros descarregados ficam no disco.")) return;
+    try { await api("/api/torrent", {hash: act.dataset.hash, action: act.dataset.act}); refreshTorrents(); }
+    catch (error) { toast(error.message, true); }
+    return;
+  }
+  const subs = event.target.closest("button[data-subs]");
+  if (subs) { openSubtitles(subs.dataset.subs, subs.dataset.name); return; }
+  const open = event.target.closest("button[data-open]");
+  if (open) {
+    try { const r = await api("/api/open", {hash: open.dataset.open}); toast(`A abrir ${r.folder}`); }
+    catch (error) { toast(error.message, true); }
+    return;
+  }
+  const play = event.target.closest("button[data-play]");
+  if (play) choosePlay(play.dataset.play, play.dataset.name);
+});
+
+// ---------- ver ----------
+let playHash = "";
+
+async function startPlay(index) {
+  try {
+    const r = await api("/api/play", index === undefined ? {hash: playHash} : {hash: playHash, index});
+    toast(`A abrir no mpv: ${r.name}`);
+    $("play").close();
+  } catch (error) { toast(error.message, true); }
+}
+
+// Um só vídeo completo abre logo; com vários (série, extras) pergunta qual.
+async function choosePlay(hash, name) {
+  playHash = hash;
+  let videos;
+  try { videos = await api(`/api/videos?hash=${hash}`); }
+  catch (error) { toast(error.message, true); return; }
+  const ready = videos.filter((v) => v.complete);
+  if (ready.length === 0) { toast("Ainda nenhum vídeo deste torrent está completo.", true); return; }
+  if (videos.length === 1) { startPlay(); return; }
+  $("play-note").textContent = name;
+  $("play-list").innerHTML = videos.map((v) => {
+    const label = v.name.split("/").pop() + (v.complete ? "" : " (incompleto)") + (v.subtitles.length ? " · com legenda" : "");
+    return `<button data-index="${v.index}"${v.complete ? "" : " disabled"}>${esc(label)}</button>`;
+  }).join("");
+  $("play").showModal();
+}
+
+$("play-list").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-index]");
+  if (button) startPlay(Number(button.dataset.index));
+});
+$("play-close").addEventListener("click", () => $("play").close());
+
+// ---------- legendas ----------
+let subsHash = "";
+let subsList = [];
+let subsVideos = [];
+let syncJobs = {};
+let syncTimer = 0;
+const SYNC_LABEL = {queued: "à espera", running: "a acertar…", done: "acertada", failed: "falhou"};
+
+function currentVideo() {
+  return subsVideos.find((v) => String(v.index) === $("subs-video").value);
+}
+
+function renderHave() {
+  const video = currentVideo();
+  const names = video ? video.subtitles : [];
+  $("subs-have").hidden = names.length === 0;
+  $("subs-have-list").innerHTML = names.map((name) => {
+    const job = syncJobs[name];
+    const busy = job && (job.state === "queued" || job.state === "running");
+    const syncable = /\.(srt|ass|ssa|vtt)$/i.test(name);
+    let state = "";
+    if (job) {
+      const cls = job.state === "failed" ? "note bad" : job.state === "done" ? "badge sync" : "note";
+      state = `<span class="${cls}" style="margin:0">${esc(SYNC_LABEL[job.state])}${job.state === "done" || job.state === "failed" ? " · " + esc(job.message) : ""}</span>`;
+    } else if (video.synced.includes(name)) {
+      state = '<span class="badge sync" title="Já foi acertada ao áudio; a original está em .orig">acertada</span>';
+    }
+    const label = video.synced.includes(name) || (job && job.state === "done") ? "Acertar outra vez" : "Acertar ao áudio";
+    const button = !syncable ? '<span class="note" style="margin:0">formato sem acerto</span>'
+      : !video.complete ? '<span class="note" style="margin:0">espera pelo fim do download</span>'
+      : `<button class="small" data-sync="${esc(name)}"${busy ? " disabled" : ""}>${busy ? "A acertar…" : label}</button>`;
+    return `<tr><td class="title">${esc(name.slice(video.name.split("/").pop().replace(/\.[^.]+$/, "").length + 1))}</td><td>${state}</td><td style="text-align:right">${button}</td></tr>`;
+  }).join("");
+}
+
+async function refreshSync() {
+  clearTimeout(syncTimer);
+  const video = currentVideo();
+  if (!video || !$("subs").open) return;
+  try {
+    const jobs = await api(`/api/subsync?hash=${subsHash}&index=${video.index}`);
+    const before = syncJobs;
+    syncJobs = Object.fromEntries(jobs.map((j) => [j.subtitle, j]));
+    for (const job of jobs) {
+      const was = before[job.subtitle];
+      if (was && was.state !== job.state && job.state === "done") toast(`Legenda acertada · ${job.message}`);
+      if (was && was.state !== job.state && job.state === "failed") toast(job.message, true);
+    }
+    renderHave();
+    if (jobs.some((j) => j.state === "queued" || j.state === "running")) syncTimer = setTimeout(refreshSync, 2000);
+  } catch (error) { toast(error.message, true); }
+}
+
+const PROVIDER = {opensubtitles: "OpenSubtitles", subdl: "SubDL"};
+let insideTracks = [];
+
+function renderInside() {
+  $("subs-inside").hidden = insideTracks.length === 0;
+  $("subs-inside-list").innerHTML = insideTracks.map((t) => {
+    const what = [t.title || (t.language ? "" : "sem língua"), t.forced ? "forçada" : "", t.hearing_impaired ? "para surdos" : ""].filter(Boolean).join(" · ");
+    const action = t.text
+      ? `<button class="small" data-extract="${t.stream}">Extrair</button>`
+      : `<span class="note" style="margin:0" title="Legendas em imagem (${esc(t.codec)}) não passam a texto">imagem, não dá</span>`;
+    return `<tr><td><span class="lang">${esc(t.language || "?")}</span></td><td class="title">${esc(what)} <span class="note" style="margin:0">${esc(t.codec)}</span></td><td style="text-align:right">${action}</td></tr>`;
+  }).join("");
+}
+
+async function loadInside() {
+  insideTracks = [];
+  renderInside();
+  const video = currentVideo();
+  if (!video || !video.complete) return;
+  try {
+    insideTracks = await api(`/api/embedded?hash=${subsHash}&index=${video.index}`);
+  } catch (error) { insideTracks = []; }
+  if (currentVideo() === video) renderInside();
+}
+
+async function loadVideos() {
+  subsVideos = await api(`/api/videos?hash=${subsHash}`);
+  syncJobs = {};
+  renderHave();
+  refreshSync();
+  return subsVideos;
+}
+
+async function openSubtitles(hash, name) {
+  subsHash = hash;
+  $("subs-wrap").hidden = true; $("subs-list").innerHTML = "";
+  $("subs-note").className = "note";
+  $("subs-note").textContent = subsAvailable ? "" : "Para procurar legendas na net falta uma chave (OpenSubtitles ou SubDL) em ~/.config/torstack/app.toml.";
+  insideTracks = []; renderInside();
+  $("subs-search").disabled = !subsAvailable;
+  $("subs-video").innerHTML = ""; $("subs-video-note").textContent = name;
+  $("subs").showModal();
+  try {
+    const videos = await loadVideos();
+    if (videos.length === 0) {
+      $("subs-video-note").textContent = "Este torrent não tem vídeos (ou ainda não tem a lista de ficheiros).";
+      $("subs-search").disabled = true; return;
+    }
+    $("subs-video").innerHTML = videos.map((v) => {
+      const label = v.name.split("/").pop();
+      const extra = (v.complete ? "" : " (incompleto)") + (v.subtitles.length ? ` · já tem: ${v.subtitles.map((s) => s.split(".").slice(-2).join(".")).join(", ")}` : "");
+      return `<option value="${v.index}">${esc(label + extra)}</option>`;
+    }).join("");
+    renderHave(); refreshSync(); loadInside();
+    if (subsAvailable && videos.length === 1) searchSubtitles();
+  } catch (error) { $("subs-note").className = "note bad"; $("subs-note").textContent = error.message; }
+}
+
+async function searchSubtitles() {
+  const note = $("subs-note");
+  note.className = "note"; note.textContent = "A procurar…";
+  $("subs-wrap").hidden = true;
+  try {
+    const data = await api(`/api/subtitles?hash=${subsHash}&index=${$("subs-video").value}`);
+    subsList = data.subtitles;
+    const g = data.guess;
+    const what = g.title + (g.season != null ? ` · T${g.season} E${g.episode}` : g.year ? ` (${g.year})` : "");
+    const synced = subsList.filter((s) => s.hash_match).length;
+    note.className = "note";
+    note.textContent = `${subsList.length} legendas para “${what}”`;
+    const failed = (data.errors || []).length ? ` · ${data.errors.join(" · ")}` : "";
+    if (!data.hashed) {
+      note.className = "note warn";
+      note.textContent += " · vídeo incompleto: não dá para saber quais estão sincronizadas, confirma a versão pelo nome";
+    } else if (subsList.length && !synced) {
+      note.className = "note warn";
+      note.textContent += " · nenhuma está sincronizada com este ficheiro: escolhe a de nome mais parecido (no mpv, z / x acertam o atraso)";
+    } else if (synced) {
+      note.textContent += ` · ${synced} sincronizada${synced > 1 ? "s" : ""} com este ficheiro (aparecem primeiro)`;
+    }
+    if (failed) { note.className = "note warn"; note.textContent += failed; }
+    $("subs-list").innerHTML = subsList.map((s, i) => `<tr>
+      <td><span class="lang">${esc(s.language)}</span>${s.hearing_impaired ? ' <span title="Para surdos">♿</span>' : ""}</td>
+      <td class="title">${esc(s.release || s.title)}${s.hash_match ? '<span class="badges"><span class="badge sync" title="Feita para este ficheiro exato (mesmo hash)">sincronizada</span></span>' : ""}</td>
+      <td>${esc(PROVIDER[s.provider] || s.provider)}</td>
+      <td class="num">${s.provider === "subdl" ? "" : s.downloads}</td>
+      <td><button class="small" data-sub="${i}">Usar</button></td>
+    </tr>`).join("");
+    $("subs-wrap").hidden = subsList.length === 0;
+  } catch (error) { note.className = "note bad"; note.textContent = error.message; }
+}
+
+$("subs-search").addEventListener("click", searchSubtitles);
+$("subs-video").addEventListener("change", () => { syncJobs = {}; renderHave(); refreshSync(); loadInside(); });
+$("subs-inside-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-extract]");
+  if (!button) return;
+  button.disabled = true; button.textContent = "A extrair…";
+  try {
+    const saved = await api("/api/embedded", {hash: subsHash, index: Number($("subs-video").value), stream: Number(button.dataset.extract)});
+    toast(`Legenda extraída: ${saved.name}`);
+    const keep = $("subs-video").value;
+    await loadVideos();
+    $("subs-video").value = keep;
+    renderHave();
+    button.textContent = "Extraída";
+  } catch (error) { button.disabled = false; button.textContent = "Extrair"; toast(error.message, true); }
+});
+$("subs-have-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-sync]");
+  if (!button) return;
+  button.disabled = true;
+  try {
+    const job = await api("/api/subsync", {hash: subsHash, index: Number($("subs-video").value), subtitle: button.dataset.sync});
+    syncJobs[job.subtitle] = job;
+    renderHave();
+    syncTimer = setTimeout(refreshSync, 1500);
+  } catch (error) { button.disabled = false; toast(error.message, true); }
+});
+$("subs-close").addEventListener("click", () => $("subs").close());
+$("subs-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-sub]");
+  if (!button) return;
+  const s = subsList[Number(button.dataset.sub)];
+  button.disabled = true;
+  try {
+    const saved = await api("/api/subtitles", {hash: subsHash, index: Number($("subs-video").value), provider: s.provider, file_id: s.file_id, language: s.language});
+    button.textContent = "Guardada";
+    const hint = s.hash_match ? "" : " · se vier fora de tempo, usa “Acertar ao áudio” em cima";
+    const left = saved.remaining >= 0 ? ` · restam ${saved.remaining} downloads hoje` : "";
+    toast(`Legenda guardada ao lado do vídeo${left}${hint}`);
+    const keep = $("subs-video").value;
+    await loadVideos();
+    $("subs-video").value = keep;
+    renderHave();
+  } catch (error) {
+    button.disabled = false;
+    const other = insideTracks.some((t) => t.text) ? " · tenta as legendas dentro do vídeo ou outra fonte" : " · tenta outra fonte da lista";
+    toast(error.message + (error.status === 429 ? other : ""), true);
+  }
+});
+
+refreshStatus();
+refreshTorrents();
+setInterval(refreshTorrents, 2000);
+setInterval(refreshStatus, 10000);
+</script>
+</body>
+</html>
