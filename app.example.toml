@@ -41,7 +41,20 @@ enabled = true
 movies = "~/Videos/Filmes"
 series = "~/Videos/Séries"
 notify = true          # notify-send quando um download acaba
+# Quando um download acaba, põe uma legenda na 1.ª língua de [opensubtitles]
+# languages (pela ordem: feita para o ficheiro > a que vem dentro do vídeo >
+# a melhor da net, acertada ao áudio com o ffsubsync). A notificação diz
+# "Pronto a ver, com legendas" quando correu bem.
+auto_subtitles = true
 # Limites de seeding aplicados ao qBittorrent ao arrancar (pára o seeding
 # ao chegar ao primeiro). max_ratio = 0 desliga os limites.
 max_ratio = 2.0
 max_seeding_minutes = 10080   # 7 dias
+
+[search]
+# A "melhor escolha" destacada no topo dos resultados.
+resolution = "1080p"           # SD, 720p, 1080p ou 2160p
+prefer = ["x265"]              # etiquetas que somam pontos (x265, av1, hdr, dv, remux)
+avoid = ["remux", "dv"]        # etiquetas que tiram pontos (dv = Dolby Vision)
+min_seeders = 3
+max_gb = 25.0                  # maior do que isto não é escolhido

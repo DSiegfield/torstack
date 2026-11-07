@@ -15,6 +15,7 @@ import enum
 import hashlib
 import http.cookiejar
 import json
+import math
 import os
 import re
 import shutil
@@ -45,6 +46,12 @@ JACKETT_CONFIG = Path.home() / ".config/Jackett/ServerConfig.json"
 JACKETT_INDEXERS = Path.home() / ".config/Jackett/Indexers"
 VIDEOS = Path.home() / "Videos"
 PAGE = Path(__file__).with_name("index.html")
+# o mpv corre este script: ao fechar um vídeo escreve onde ficou (vistos e "Continuar a ver")
+MPV_SCRIPT = Path(__file__).with_name("torstack-watch.lua")
+WATCH_LOG = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "torstack/watch.jsonl"
+# visto: chegou ao fim, ou passou desta parte (o genérico final não conta)
+WATCHED_SHARE = 0.92
+GB = 1024**3
 USER_AGENT = "torstack v0.1"
 TIMEOUT = 60
 # o Byparr leva ~1 min por desafio da Cloudflare e trata um de cada vez
@@ -223,6 +230,38 @@ class LibraryConfig:
     notify: bool = True
     max_ratio: float = 2.0
     max_seeding_minutes: int = 7 * 24 * 60
+    # quando um download acaba, procura a legenda sozinho (hash certo → faixa do vídeo → acerto ao áudio)
+    auto_subtitles: bool = True
+
+
+@dataclass(frozen=True)
+class SearchConfig:
+    """O que conta para a "melhor escolha" no topo dos resultados."""
+
+    resolution: Resolution = Resolution.FULL_HD
+    prefer: tuple[ReleaseTag, ...] = (ReleaseTag.X265,)
+    avoid: tuple[ReleaseTag, ...] = (ReleaseTag.REMUX, ReleaseTag.DOLBY_VISION)
+    min_seeders: int = 3
+    max_gb: float = 25.0
+
+
+def _tags(table: dict[str, Any], key: str, default: tuple[ReleaseTag, ...]) -> tuple[ReleaseTag, ...]:
+    value = table.get(key, [tag.value for tag in default])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise TypeError(f"{key} tem de ser uma lista de textos em {CONFIG_PATH}")
+    known = {tag.value.lower(): tag for tag in ReleaseTag}
+    unknown = [item for item in value if item.lower() not in known]
+    if unknown:
+        raise ValueError(f"{key}: não conheço {', '.join(unknown)} (há {', '.join(known)}) em {CONFIG_PATH}")
+    return tuple(known[item.lower()] for item in value)
+
+
+def _resolution(table: dict[str, Any], key: str, default: Resolution) -> Resolution:
+    value = _text(table, key, default.value)
+    for resolution in Resolution:
+        if resolution.value and resolution.value.lower() == value.lower():
+            return resolution
+    raise ValueError(f"{key} tem de ser 2160p, 1080p, 720p ou SD em {CONFIG_PATH}")
 
 
 def _flag(table: dict[str, Any], key: str, default: bool) -> bool:
@@ -265,6 +304,7 @@ class Config:
     library: LibraryConfig
     jackett_url: str = "http://127.0.0.1:9117"
     tmdb: TmdbConfig = TmdbConfig()
+    search: SearchConfig = SearchConfig()
 
     @classmethod
     def load(cls) -> Config:
@@ -276,6 +316,7 @@ class Config:
         subs = _table(data, "opensubtitles")
         library = _table(data, "library")
         tmdb = _table(data, "tmdb")
+        search_prefs = _table(data, "search")
         languages = subs.get("languages", list(SubtitlesConfig.languages))
         if not isinstance(languages, list) or not all(isinstance(lang, str) for lang in languages):
             raise ValueError(f"languages tem de ser uma lista de textos em {CONFIG_PATH}")
@@ -301,11 +342,19 @@ class Config:
                 max_seeding_minutes=int(
                     _number(library, "max_seeding_minutes", LibraryConfig.max_seeding_minutes)
                 ),
+                auto_subtitles=_flag(library, "auto_subtitles", LibraryConfig.auto_subtitles),
             ),
             jackett_url=_text(_table(data, "jackett"), "url", "http://127.0.0.1:9117"),
             tmdb=TmdbConfig(
                 api_key=_text(tmdb, "api_key", "").strip(),
                 language=_text(tmdb, "language", TmdbConfig.language),
+            ),
+            search=SearchConfig(
+                resolution=_resolution(search_prefs, "resolution", SearchConfig.resolution),
+                prefer=_tags(search_prefs, "prefer", SearchConfig.prefer),
+                avoid=_tags(search_prefs, "avoid", SearchConfig.avoid),
+                min_seeders=int(_number(search_prefs, "min_seeders", SearchConfig.min_seeders)),
+                max_gb=_number(search_prefs, "max_gb", SearchConfig.max_gb),
             ),
         )
 
@@ -423,6 +472,8 @@ class SearchResult:
     infohash: str
     resolution: Resolution
     tags: tuple[ReleaseTag, ...]
+    # a nota da "melhor escolha" (ver release_score); None = não recomendar
+    score: float | None = None
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> SearchResult:
@@ -442,6 +493,31 @@ class SearchResult:
             resolution=resolution_of(title),
             tags=release_tags(title),
         )
+
+
+# do pior para o melhor; UNKNOWN fica de fora (não se sabe)
+RESOLUTION_ORDER = (Resolution.SD, Resolution.HD, Resolution.FULL_HD, Resolution.UHD)
+MIN_RELEASE_BYTES = 150 * 1024 * 1024
+
+
+def release_score(result: SearchResult, prefs: SearchConfig) -> float | None:
+    """Quanto vale um torrent para ver já: a resolução pedida, as tags preferidas e muitos seeders.
+
+    None quando não se deve recomendar: CAM, poucos seeders ou tamanho fora do razoável.
+    """
+    if ReleaseTag.CAM in result.tags or result.seeders < prefs.min_seeders:
+        return None
+    if not MIN_RELEASE_BYTES <= result.size <= prefs.max_gb * GB:
+        return None
+    score = 5.0
+    if result.resolution in RESOLUTION_ORDER and prefs.resolution in RESOLUTION_ORDER:
+        steps = RESOLUTION_ORDER.index(result.resolution) - RESOLUTION_ORDER.index(prefs.resolution)
+        # abaixo perde-se qualidade; acima ficam ficheiros enormes para o mesmo filme
+        score = 40.0 - (18.0 * -steps if steps < 0 else 25.0 * steps)
+    score += sum(15.0 for tag in prefs.prefer if tag in result.tags)
+    score -= sum(25.0 for tag in prefs.avoid if tag in result.tags)
+    score += min(30.0, 10.0 * math.log10(result.seeders + 1))
+    return round(score, 2)
 
 
 @dataclass(frozen=True)
@@ -487,7 +563,9 @@ def search(config: Config, query: str, category: Category, indexer: str) -> Sear
         return SearchReply(results=[], failures=[IndexerFailure(name=indexer, error=message)])
     raw_results = data.get("Results", [])
     results = [SearchResult.from_json(item) for item in raw_results if isinstance(item, dict)]
-    results = [result for result in results if result.link]
+    results = [
+        replace(result, score=release_score(result, config.search)) for result in results if result.link
+    ]
     results.sort(key=lambda result: result.seeders, reverse=True)
     failures = [
         IndexerFailure(name=_str(item.get("Name")), error=_str(item.get("Error")).split("\n", 1)[0][:200])
@@ -626,6 +704,10 @@ class Torrent:
     seeders: int
     save_path: str
     content_path: str
+    peers: int = 0
+    # segundos desde 1970; completion_on fica a 0 (ou negativo) enquanto não acaba
+    added_on: int = 0
+    completion_on: int = 0
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> Torrent:
@@ -641,6 +723,9 @@ class Torrent:
             seeders=_int(item.get("num_seeds")),
             save_path=_str(item.get("save_path")),
             content_path=_str(item.get("content_path")),
+            peers=_int(item.get("num_leechs")),
+            added_on=_int(item.get("added_on")),
+            completion_on=_int(item.get("completion_on")),
         )
 
 
@@ -969,6 +1054,14 @@ def sync_failure(output: str) -> str:
     if errors:
         return f"o ffsubsync falhou: {errors[-1][:200]}"
     return "o ffsubsync não conseguiu ler a legenda (vazia ou num formato estranho?)"
+
+
+@dataclass(frozen=True)
+class SubtitleSearch:
+    guess: VideoGuess
+    hashed: bool  # deu para calcular o hash (o vídeo está inteiro)
+    subtitles: list[Subtitle]
+    errors: list[str]
 
 
 @dataclass(frozen=True)
@@ -1311,6 +1404,186 @@ def subtitle_path(video: Path, language: str, file_name: str) -> Path:
     return video.with_name(f"{video.stem}.{language}{extension}")
 
 
+# ---------- legendas automáticas (quando um download acaba) ----------
+
+
+class AutoSource(enum.Enum):
+    HASHED = "hashed"  # feita para este ficheiro exato (hash do OpenSubtitles)
+    EMBEDDED = "embedded"  # uma faixa que vem dentro do vídeo
+    SYNCED = "synced"  # a melhor da net, acertada ao áudio pelo ffsubsync
+
+
+@dataclass(frozen=True)
+class AutoChoice:
+    source: AutoSource
+    language: str
+    subtitle: Subtitle | None = None
+    track: EmbeddedTrack | None = None
+
+
+_BRAZIL = _token(r"bra[sz]il(?:ian|eiro)?|pt[ ._-]?br")
+
+
+def track_language(track: EmbeddedTrack) -> str:
+    """A língua de uma faixa no formato das nossas (pt-pt, pt-br, en…); "" se não se souber."""
+    code = track.language.lower()
+    short = TRACK_LANGUAGES.get(code, code if re.fullmatch(r"[a-z]{2}", code) else "").lower()
+    if short == "pt":
+        return "pt-br" if _BRAZIL.search(track.title) else "pt-pt"
+    return short
+
+
+def language_tag(language: str) -> str:
+    """pt-pt → pt-PT, como nos nomes das legendas."""
+    base, _, region = language.partition("-")
+    return f"{base}-{region.upper()}" if region else base
+
+
+def has_subtitle_in(video: Path, language: str) -> bool:
+    """Já há ao lado do vídeo uma legenda nesta língua (Filme.pt-PT.srt, Filme.pt-pt.2.srt…)?"""
+    subtitles, _ = subtitles_beside(video)
+    for name in subtitles:
+        tag = name[len(video.stem) + 1 :].lower()
+        if tag.startswith(language + ".") or (language == "pt-pt" and tag.startswith("pt.")):
+            return True
+    return False
+
+
+def choose_auto_subtitle(
+    subtitles: list[Subtitle], tracks: list[EmbeddedTrack], languages: tuple[str, ...]
+) -> AutoChoice | None:
+    """Língua a língua (pela ordem da config): com o hash certo, senão a faixa do vídeo, senão a da net.
+
+    `subtitles` vem ordenado por rank_subtitles; faixas forçadas (só os letreiros) e em imagem não servem.
+    """
+    for language in languages:
+        online = [s for s in subtitles if s.language.lower() == language]
+        if hashed := [s for s in online if s.hash_match]:
+            return AutoChoice(source=AutoSource.HASHED, language=language, subtitle=hashed[0])
+        inside = [t for t in tracks if t.text and not t.forced and track_language(t) == language]
+        if inside:
+            track = min(inside, key=lambda t: t.hearing_impaired)
+            return AutoChoice(source=AutoSource.EMBEDDED, language=language, track=track)
+        if online:
+            return AutoChoice(source=AutoSource.SYNCED, language=language, subtitle=online[0])
+    return None
+
+
+@dataclass(frozen=True)
+class AutoResult:
+    video: str
+    source: AutoSource | None  # None = já tinha, ou não encontrou nada
+    language: str
+    message: str
+
+
+# ---------- vistos e "Continuar a ver" ----------
+
+
+class WatchSource(enum.Enum):
+    MPV = "mpv"  # o torstack-watch.lua, quando o vídeo fecha
+    MANUAL = "manual"  # "Marcar visto" / "Marcar por ver"
+    MOVED = "moved"  # a arrumação mudou o vídeo de sítio: o estado vai com ele
+
+
+@dataclass(frozen=True)
+class WatchEvent:
+    """Uma linha do watch.jsonl (só se acrescenta; o estado é a soma das linhas)."""
+
+    source: WatchSource
+    path: str
+    at: float
+    position: float = 0.0
+    duration: float = 0.0
+    eof: bool = False
+    watched: bool = False
+    moved_from: str = ""
+
+    @classmethod
+    def from_json(cls, item: dict[str, Any]) -> WatchEvent | None:
+        try:
+            source = WatchSource(_str(item.get("source")))
+        except ValueError:
+            return None
+        path = _str(item.get("path"))
+        if not path:
+            return None
+        return cls(
+            source=source,
+            path=path,
+            at=_float(item.get("at")),
+            position=max(0.0, _float(item.get("position"))),
+            duration=max(0.0, _float(item.get("duration"))),
+            eof=item.get("eof") is True,
+            watched=item.get("watched") is True,
+            moved_from=_str(item.get("moved_from")),
+        )
+
+    def to_json(self) -> dict[str, object]:
+        data: dict[str, object] = asdict(self)
+        data["source"] = self.source.value
+        return data
+
+
+@dataclass(frozen=True)
+class WatchState:
+    watched: bool = False
+    # onde ficou (0 = do início); um visto que se volta a ver a meio guarda a posição e continua visto
+    position: float = 0.0
+    duration: float = 0.0
+    at: float = 0.0
+
+
+def fold_watch(events: list[WatchEvent]) -> dict[str, WatchState]:
+    """O estado de cada vídeo, pela ordem das linhas."""
+    states: dict[str, WatchState] = {}
+    for event in events:
+        before = states.get(event.path, WatchState())
+        match event.source:
+            case WatchSource.MOVED:
+                if moved := states.pop(event.moved_from, None):
+                    states[event.path] = moved
+            case WatchSource.MANUAL:
+                states[event.path] = WatchState(watched=event.watched, duration=before.duration, at=event.at)
+            case WatchSource.MPV:
+                duration = event.duration or before.duration
+                ended = event.eof or (duration > 0 and event.position >= duration * WATCHED_SHARE)
+                states[event.path] = WatchState(
+                    watched=before.watched or ended,
+                    position=0.0 if ended else event.position,
+                    duration=duration,
+                    at=event.at,
+                )
+    return states
+
+
+class WatchLog:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+
+    def append(self, event: WatchEvent) -> None:
+        with self.lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(event.to_json(), ensure_ascii=False) + "\n")
+
+    def states(self) -> dict[str, WatchState]:
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return {}
+        events: list[WatchEvent] = []
+        for line in lines:
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # uma linha cortada (o mpv morreu a meio) não estraga as outras
+            if isinstance(item, dict) and (event := WatchEvent.from_json(item)):
+                events.append(event)
+        return fold_watch(events)
+
+
 # ---------- biblioteca ----------
 
 # ficheiros que não podem ir para nomes de pastas/ficheiros
@@ -1458,6 +1731,7 @@ class LibraryVideo:
     episode: int | None
     subtitles: list[str]
     synced: list[str]
+    watch: WatchState = WatchState()
 
 
 @dataclass(frozen=True)
@@ -1506,7 +1780,7 @@ def _library_videos(root: Path) -> list[Path]:
     return found
 
 
-def _library_video(path: Path) -> LibraryVideo:
+def _library_video(path: Path, watch: dict[str, WatchState]) -> LibraryVideo:
     subtitles, synced = subtitles_beside(path)
     return LibraryVideo(
         path=str(path),
@@ -1515,6 +1789,8 @@ def _library_video(path: Path) -> LibraryVideo:
         episode=guess_video(path.name).episode,
         subtitles=subtitles,
         synced=synced,
+        # o mpv grava o caminho que lhe deram, e a app dá-lhe sempre o resolvido
+        watch=watch.get(str(path.resolve())) or WatchState(),
     )
 
 
@@ -1531,8 +1807,9 @@ def _season_of(path: Path, series_folder: Path) -> int:
     return 0
 
 
-def scan_library(movies: Path, series: Path) -> Library:
+def scan_library(movies: Path, series: Path, watch: dict[str, WatchState] | None = None) -> Library:
     """Lê as pastas da biblioteca: cada pasta de Filmes é um filme, cada pasta de Séries uma série."""
+    watch = watch or {}
     by_movie: dict[Path, list[Path]] = {}
     for path in _library_videos(movies):
         relative = path.relative_to(movies)
@@ -1543,7 +1820,7 @@ def scan_library(movies: Path, series: Path) -> Library:
             title=key.name if key.is_dir() else key.stem,
             folder=str(key if key.is_dir() else key.parent),
             added=_added(paths),
-            videos=[_library_video(path) for path in sorted(paths, key=lambda p: -p.stat().st_size)],
+            videos=[_library_video(path, watch) for path in sorted(paths, key=lambda p: -p.stat().st_size)],
         )
         for key, paths in by_movie.items()
     ]
@@ -1572,7 +1849,7 @@ def scan_library(movies: Path, series: Path) -> Library:
                     LibrarySeason(
                         number=number,
                         episodes=sorted(
-                            (_library_video(path) for path in episodes),
+                            (_library_video(path, watch) for path in episodes),
                             key=lambda v: (v.episode is None, v.episode or 0, v.name.casefold()),
                         ),
                     )
@@ -1979,6 +2256,9 @@ class App:
         self.sync_lock = threading.Lock()
         # o portátil é fraco: um acerto de cada vez
         self.sync_slot = threading.Semaphore(1)
+        self.watch = WatchLog(WATCH_LOG)
+        # o que as legendas automáticas estão a fazer, por torrent (aparece na lista de downloads)
+        self.auto_notes: dict[str, str] = {}
 
     def status(self) -> dict[str, Any]:
         services = {}
@@ -1992,6 +2272,11 @@ class App:
             "services": services,
             "subtitles": self.config.subtitles.any_provider,
             "tmdb": self.tmdb.configured,
+            "search": {
+                "resolution": self.config.search.resolution.value,
+                "prefer": [tag.value for tag in self.config.search.prefer],
+                "avoid": [tag.value for tag in self.config.search.avoid],
+            },
         }
 
     def info(self, name: str, kind: MediaKind | None) -> MediaInfo | None:
@@ -2041,7 +2326,14 @@ class App:
 
     def library(self) -> Library:
         library = self.config.library
-        return scan_library(library.movies, library.series)
+        return scan_library(library.movies, library.series, self.watch.states())
+
+    def mark_watched(self, target: VideoTarget, watched: bool) -> None:
+        self.watch.append(
+            WatchEvent(
+                source=WatchSource.MANUAL, path=str(target.path.resolve()), at=time.time(), watched=watched
+            )
+        )
 
     def picks(self, kind: MediaKind, items: list[MediaInfo]) -> list[Pick]:
         library = self.library()
@@ -2090,7 +2382,7 @@ class App:
         videos.sort(key=lambda video: video.name)
         return videos
 
-    def find_subtitles(self, target: VideoTarget) -> dict[str, Any]:
+    def find_subtitles(self, target: VideoTarget) -> SubtitleSearch:
         path = target.path
         file_hash: str | None = None
         if target.complete:
@@ -2122,14 +2414,12 @@ class App:
                     errors.append(f"{name}: {error}")
         if errors and len(errors) == len(searches):
             raise AppError(HTTPStatus.BAD_GATEWAY, " · ".join(errors))
-        return {
-            "guess": asdict(guess),
-            "hashed": file_hash is not None,
-            "subtitles": [
-                asdict(subtitle) for subtitle in rank_subtitles(found, self.config.subtitles.languages)
-            ],
-            "errors": errors,
-        }
+        return SubtitleSearch(
+            guess=guess,
+            hashed=file_hash is not None,
+            subtitles=rank_subtitles(found, self.config.subtitles.languages),
+            errors=errors,
+        )
 
     def save_subtitle(
         self, target: VideoTarget, provider: SubtitleProvider, file_id: str, language: str
@@ -2302,6 +2592,9 @@ class App:
             torrent.hash,
             lambda t: t.state != "moving" and Path(t.save_path).resolve() == placement.location.resolve(),
         )
+        self._move_watch(
+            [(old_root / rename.old, placement.location / rename.new) for rename in placement.renames]
+        )
         for source, new in extras:
             target = placement.location / new
             if source.exists() and not target.exists():
@@ -2313,6 +2606,16 @@ class App:
             if len(top) > 1:
                 prune_empty(old_root / top[0], old_root)
         return placement
+
+    def _move_watch(self, moves: list[tuple[Path, Path]]) -> None:
+        """O que já se viu de um vídeo (antes de acabar de descarregar) vai com ele para a biblioteca."""
+        states = self.watch.states()
+        for old, new in moves:
+            old_key, new_key = str(old.resolve()), str(new.resolve())
+            if old_key in states and old_key != new_key:
+                self.watch.append(
+                    WatchEvent(source=WatchSource.MOVED, path=new_key, at=time.time(), moved_from=old_key)
+                )
 
     def finished(self, torrent: Torrent) -> None:
         library = self.config.library
@@ -2329,8 +2632,155 @@ class App:
             except AppError as error:
                 where = f"Ficou em Downloads: {error.message}"
         print(f"acabou: {torrent.name} ({where or 'sem arrumação'})", flush=True)
-        if library.notify:
+        if library.auto_subtitles and (videos := self.finished_videos(torrent.hash)):
+            # pode levar minutos (acertos ao áudio): não prende o vigia
+            threading.Thread(
+                target=self._auto_and_notify, args=(torrent, videos, where), name="auto-subs", daemon=True
+            ).start()
+        elif library.notify:
             notify("Download acabado", f"{torrent.name}\n{where}".strip())
+
+    def finished_videos(self, torrent_hash: str) -> list[Path]:
+        """Os vídeos inteiros de um torrent, já no sítio onde ficaram (sem samples)."""
+        try:
+            torrent = self.qbit.torrent(torrent_hash)
+            files = self.qbit.files(torrent_hash)
+        except (AppError, OSError) as error:
+            print(f"legendas automáticas: {error}", flush=True)
+            return []
+        root = Path(torrent.save_path)
+        return [
+            root / item.name
+            for item in sorted(files, key=lambda f: f.name)
+            if _is_video(item.name)
+            and item.progress >= 1.0
+            and not _SAMPLE.search(PurePosixPath(item.name).stem)
+            and (root / item.name).is_file()
+        ]
+
+    def _auto_and_notify(self, torrent: Torrent, videos: list[Path], where: str) -> None:
+        results: list[AutoResult] = []
+        try:
+            results = self.auto_subtitles(torrent.hash, videos)
+        except Exception as error:
+            print(f"legendas automáticas falharam: {error}", flush=True)
+        finally:
+            self.auto_notes.pop(torrent.hash, None)
+        with_subs = [r for r in results if has_subtitle_in(Path(r.video), self.first_language) or r.source]
+        if results and len(with_subs) == len(results):
+            title = "Pronto a ver, com legendas"
+        elif with_subs:
+            title = f"Pronto a ver, legendas em {len(with_subs)} de {len(results)}"
+        else:
+            title = "Pronto a ver, sem legendas"
+        lines = [torrent.name, where]
+        if len(results) == 1:
+            lines.append(results[0].message)
+        print(f"{title}: {torrent.name} · " + " · ".join(r.message for r in results), flush=True)
+        if self.config.library.notify:
+            notify(title, "\n".join(line for line in lines if line))
+
+    @property
+    def first_language(self) -> str:
+        languages = self.config.subtitles.languages
+        return languages[0] if languages else "en"
+
+    def auto_subtitles(self, torrent_hash: str, videos: list[Path]) -> list[AutoResult]:
+        """Uma legenda para cada vídeo que ainda não a tem na língua preferida."""
+        results: list[AutoResult] = []
+        downloads = self.config.subtitles.any_provider
+        for number, video in enumerate(videos, start=1):
+            if len(videos) > 1:
+                self.auto_notes[torrent_hash] = f"a tratar das legendas ({number} de {len(videos)})"
+            else:
+                self.auto_notes[torrent_hash] = "a tratar das legendas"
+            result, quota_left = self.auto_subtitle(video, downloads)
+            downloads = downloads and quota_left
+            results.append(result)
+        return results
+
+    def auto_subtitle(self, video: Path, downloads: bool) -> tuple[AutoResult, bool]:
+        """(o que fez, se ainda dá para descarregar legendas hoje)."""
+        languages = self.config.subtitles.languages
+        if has_subtitle_in(video, self.first_language):
+            return AutoResult(
+                video=str(video), source=None, language=self.first_language, message="já tinha"
+            ), True
+        target = VideoTarget(path=video, complete=True)
+        online: list[Subtitle] = []
+        problems: list[str] = []
+        if downloads:
+            try:
+                online = self.find_subtitles(target).subtitles
+            except AppError as error:
+                problems.append(error.message)
+        try:
+            tracks = embedded_tracks(video)
+        except AppError as error:
+            tracks = []
+            problems.append(error.message)
+        choice = choose_auto_subtitle(online, tracks, languages)
+        quota_left = True
+        if choice and choice.subtitle:
+            subtitle = choice.subtitle
+            try:
+                saved = self.save_subtitle(target, subtitle.provider, subtitle.file_id, subtitle.language)
+            except AppError as error:
+                # sem downloads hoje (ou a fonte falhou): ainda pode haver uma faixa dentro do vídeo
+                quota_left = error.status is not HTTPStatus.TOO_MANY_REQUESTS
+                problems.append(error.message)
+                choice = choose_auto_subtitle([], tracks, languages)
+            else:
+                if saved.remaining == 0:
+                    quota_left = False
+                if choice.source is AutoSource.HASHED:
+                    return self._auto_done(video, choice, "feita para este ficheiro"), quota_left
+                return self._auto_done(video, choice, self._auto_sync(video, Path(saved.path))), quota_left
+        if choice and choice.track:
+            try:
+                self._auto_extract(video, choice)
+            except AppError as error:
+                problems.append(error.message)
+            else:
+                return self._auto_done(video, choice, "a que vinha no vídeo"), quota_left
+        reason = " · ".join(problems) or "nenhuma nas línguas escolhidas"
+        return AutoResult(
+            video=str(video), source=None, language="", message=f"sem legenda: {reason}"
+        ), quota_left
+
+    def _auto_done(self, video: Path, choice: AutoChoice, how: str) -> AutoResult:
+        language = language_tag(choice.language)
+        return AutoResult(
+            video=str(video), source=choice.source, language=choice.language, message=f"{language}, {how}"
+        )
+
+    def _auto_extract(self, video: Path, choice: AutoChoice) -> None:
+        track = choice.track
+        if track is None:
+            return
+        destination = subtitle_path(
+            video, language_tag(choice.language), "x" + TEXT_SUBTITLE_CODECS[track.codec]
+        )
+        if destination.exists():
+            destination = extracted_name(video, track)
+        with self.sync_slot:
+            extract_track(video, track, destination)
+
+    def _auto_sync(self, video: Path, subtitle: Path) -> str:
+        """Acerta ao áudio uma legenda que não foi feita para este ficheiro (no mesmo fio, à vez)."""
+        try:
+            program = ffsubsync_path()
+        except AppError:
+            return "da net (sem o ffsubsync para a acertar)"
+        if subtitle.suffix.lower() not in SYNCABLE_EXTENSIONS:
+            return f"da net (o ffsubsync não acerta {subtitle.suffix})"
+        self._set_sync(subtitle, SyncState.QUEUED, "à espera")
+        self._run_sync(program, video, subtitle)
+        with self.sync_lock:
+            job = self.sync_jobs.get(subtitle)
+        if job and job.state is SyncState.DONE:
+            return f"da net, acertada ao áudio ({job.message})"
+        return f"da net, não deu para acertar ({job.message if job else 'sem resposta'})"
 
     def play(self, torrent_hash: str, index: int | None) -> str:
         if shutil.which("mpv") is None:
@@ -2355,10 +2805,18 @@ class App:
             raise AppError(HTTPStatus.NOT_FOUND, "o mpv não está instalado")
         if not target.complete:
             raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
-        argv = ["mpv", "--force-window=immediate"]
+        argv = ["mpv", "--force-window=immediate", "--save-position-on-quit"]
+        if MPV_SCRIPT.is_file():
+            WATCH_LOG.parent.mkdir(parents=True, exist_ok=True)
+            argv += [f"--script={MPV_SCRIPT}", f"--script-opts=torstack-log={WATCH_LOG}"]
+        video = target.path.resolve()  # a chave do watch.jsonl é o caminho real
+        state = self.watch.states().get(str(video))
+        if state and state.position == 0:
+            # visto até ao fim (ou marcado à mão): começa do início, não do que o mpv tenha guardado
+            argv.append("--no-resume-playback")
         if subtitle := self.preferred_subtitle(target.path):
             argv.append(f"--sub-file={subtitle}")
-        launch([*argv, "--", str(target.path)])
+        launch([*argv, "--", str(video)])
         return target.path.name
 
     def preferred_subtitle(self, video: Path) -> Path | None:
@@ -2545,7 +3003,13 @@ class Handler(BaseHTTPRequestHandler):
                 app.qbit.add(link)
                 self._json({"ok": True})
             case ("GET", "/api/torrents"):
-                self._json([asdict(torrent) for torrent in app.qbit.torrents()])
+                notes = dict(app.auto_notes)
+                self._json(
+                    [
+                        {**asdict(torrent), "note": notes.get(torrent.hash, "")}
+                        for torrent in app.qbit.torrents()
+                    ]
+                )
             case ("POST", "/api/torrent"):
                 body = self._body()
                 app.qbit.act(_str(body.get("hash")), TorrentAction(_str(body.get("action"))))
@@ -2553,7 +3017,7 @@ class Handler(BaseHTTPRequestHandler):
             case ("GET", "/api/videos"):
                 self._json([asdict(video) for video in app.videos(params["hash"])])
             case ("GET", "/api/subtitles"):
-                self._json(app.find_subtitles(self._target(dict(params))))
+                self._json(asdict(app.find_subtitles(self._target(dict(params)))))
             case ("POST", "/api/subtitles"):
                 body = self._body()
                 try:
@@ -2596,6 +3060,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "folder": folder})
             case ("GET", "/api/library"):
                 self._json(asdict(app.library()))
+            case ("POST", "/api/watched"):
+                body = self._body()
+                app.mark_watched(app.library_target(_str(body.get("path"))), body.get("watched") is True)
+                self._json({"ok": True})
             case ("GET", "/api/info"):
                 kind = params.get("kind")
                 info = app.info(params.get("name", ""), MediaKind(kind) if kind else None)

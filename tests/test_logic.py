@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -892,3 +893,192 @@ class SubtitleWork(unittest.TestCase):
         self.assertEqual([s.file_id for s in found], ["1"])
         self.assertEqual(len(fake.urls), 1)
         self.assertIn("type=episode", fake.urls[0])
+
+
+def _result(
+    resolution: Resolution,
+    *,
+    seeders: int = 50,
+    size: int = 4 * GB,
+    tags: tuple[ReleaseTag, ...] = (),
+) -> SearchResult:
+    return replace(
+        _hit(f"{resolution.value}-{seeders}", seeders, "a" * 40), resolution=resolution, size=size, tags=tags
+    )
+
+
+class BestPick(unittest.TestCase):
+    prefs = app.SearchConfig()
+
+    def test_never_recommends_cam_dead_or_odd_sizes(self) -> None:
+        for result in [
+            _result(Resolution.FULL_HD, tags=(ReleaseTag.CAM,)),
+            _result(Resolution.FULL_HD, seeders=2),
+            _result(Resolution.FULL_HD, size=50 * 1024**2),
+            _result(Resolution.FULL_HD, size=40 * GB),
+        ]:
+            with self.subTest(result=result):
+                self.assertIsNone(app.release_score(result, self.prefs))
+
+    def test_prefers_the_asked_resolution_and_tags(self) -> None:
+        def score(result: SearchResult) -> float:
+            return app.release_score(result, self.prefs) or 0.0
+
+        full_hd = _result(Resolution.FULL_HD)
+        self.assertGreater(score(full_hd), score(_result(Resolution.HD)))
+        self.assertGreater(score(full_hd), score(_result(Resolution.UHD)))
+        self.assertGreater(score(full_hd), score(_result(Resolution.UNKNOWN)))
+        self.assertGreater(score(_result(Resolution.FULL_HD, tags=(ReleaseTag.X265,))), score(full_hd))
+        self.assertLess(score(_result(Resolution.FULL_HD, tags=(ReleaseTag.REMUX,))), score(full_hd))
+        # mais seeders ajuda, mas não passa à frente da resolução certa
+        self.assertGreater(score(_result(Resolution.FULL_HD, seeders=500)), score(full_hd))
+        self.assertGreater(
+            score(_result(Resolution.FULL_HD, seeders=30)), score(_result(Resolution.HD, seeders=5000))
+        )
+
+    def test_search_config_from_toml(self) -> None:
+        table = {"resolution": "720p", "prefer": ["av1", "HDR"]}
+        self.assertEqual(app._resolution(table, "resolution", Resolution.FULL_HD), Resolution.HD)
+        self.assertEqual(app._tags(table, "prefer", ()), (ReleaseTag.AV1, ReleaseTag.HDR))
+        self.assertEqual(app._tags(table, "avoid", (ReleaseTag.CAM,)), (ReleaseTag.CAM,))
+        with self.assertRaises(ValueError):
+            app._tags({"prefer": ["h264"]}, "prefer", ())
+        with self.assertRaises(ValueError):
+            app._resolution({"resolution": "4k"}, "resolution", Resolution.FULL_HD)
+
+
+def _mpv(
+    path: str, at: float, position: float, duration: float = 1000.0, eof: bool = False
+) -> app.WatchEvent:
+    return app.WatchEvent(
+        source=app.WatchSource.MPV, path=path, at=at, position=position, duration=duration, eof=eof
+    )
+
+
+class Watched(unittest.TestCase):
+    def test_fold(self) -> None:
+        states = app.fold_watch([_mpv("/a.mkv", 1, 300)])
+        self.assertEqual(states["/a.mkv"], app.WatchState(watched=False, position=300, duration=1000, at=1))
+        # perto do fim (créditos) conta como visto e volta ao início
+        states = app.fold_watch([_mpv("/a.mkv", 1, 300), _mpv("/a.mkv", 2, 950)])
+        self.assertEqual(states["/a.mkv"], app.WatchState(watched=True, position=0, duration=1000, at=2))
+        # rever a meio guarda a posição e continua visto
+        states = app.fold_watch([_mpv("/a.mkv", 1, 10, eof=True), _mpv("/a.mkv", 2, 120)])
+        self.assertTrue(states["/a.mkv"].watched)
+        self.assertEqual(states["/a.mkv"].position, 120)
+        # à mão: visto/por ver, sempre do início
+        unmark = app.WatchEvent(source=app.WatchSource.MANUAL, path="/a.mkv", at=3, watched=False)
+        states = app.fold_watch([_mpv("/a.mkv", 1, 120), unmark])
+        self.assertEqual((states["/a.mkv"].watched, states["/a.mkv"].position), (False, 0))
+        # a arrumação muda o vídeo de sítio e o estado vai com ele
+        moved = app.WatchEvent(source=app.WatchSource.MOVED, path="/b.mkv", at=4, moved_from="/a.mkv")
+        states = app.fold_watch([_mpv("/a.mkv", 1, 120), moved])
+        self.assertNotIn("/a.mkv", states)
+        self.assertEqual(states["/b.mkv"].position, 120)
+
+    def test_log_ignores_broken_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            log = app.WatchLog(Path(folder) / "sub" / "watch.jsonl")
+            self.assertEqual(log.states(), {})
+            log.append(_mpv("/a.mkv", 1, 300))
+            with log.path.open("a") as handle:
+                handle.write("não é json\n")
+                handle.write('{"source": "outra", "path": "/c.mkv"}\n')
+                handle.write('{"source": "mpv", "path": "/b.mkv", "at": 5, "position": 58, "duration": 60}\n')
+                handle.write('{"source": "mpv", "path": "/x.mkv", "at": 6, "pos')  # o mpv fechou a meio
+            states = log.states()
+        self.assertEqual(set(states), {"/a.mkv", "/b.mkv"})
+        self.assertTrue(states["/b.mkv"].watched)
+        self.assertEqual(app.WatchEvent.from_json(_mpv("/a.mkv", 1, 2).to_json()), _mpv("/a.mkv", 1, 2))
+
+    def test_library_carries_the_state(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            movies = Path(folder) / "Filmes"
+            video = movies / "Dune (2021)" / "Dune (2021).mkv"
+            video.parent.mkdir(parents=True)
+            video.write_bytes(b"x")
+            state = app.WatchState(watched=True, at=5)
+            library = app.scan_library(movies, Path(folder) / "Séries", {str(video.resolve()): state})
+        self.assertEqual(library.movies[0].videos[0].watch, state)
+
+    def test_marking_writes_the_resolved_path(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = app.Config(
+                qbit=app.QbitConfig(),
+                subtitles=app.SubtitlesConfig(),
+                library=LibraryConfig(movies=root / "Filmes", series=root / "Séries"),
+            )
+            instance = app.App(config)
+            instance.watch = app.WatchLog(root / "watch.jsonl")
+            video = root / "Filmes" / "A" / "A.mkv"
+            video.parent.mkdir(parents=True)
+            video.write_bytes(b"x")
+            instance.mark_watched(instance.library_target(str(root / "Filmes" / "." / "A" / "A.mkv")), True)
+            self.assertTrue(instance.library().movies[0].videos[0].watch.watched)
+
+
+def _track(
+    language: str, *, title: str = "", text: bool = True, forced: bool = False, hi: bool = False
+) -> EmbeddedTrack:
+    return EmbeddedTrack(
+        stream=1,
+        codec="subrip",
+        language=language,
+        title=title,
+        text=text,
+        forced=forced,
+        hearing_impaired=hi,
+    )
+
+
+class AutoSubtitles(unittest.TestCase):
+    languages = ("pt-pt", "pt-br", "en")
+
+    def test_track_language(self) -> None:
+        self.assertEqual(app.track_language(_track("por")), "pt-pt")
+        self.assertEqual(app.track_language(_track("por", title="Portuguese (Brazilian)")), "pt-br")
+        self.assertEqual(app.track_language(_track("pob")), "pt-br")
+        self.assertEqual(app.track_language(_track("eng")), "en")
+        self.assertEqual(app.track_language(_track("und")), "")
+
+    def test_order_hash_then_inside_then_online(self) -> None:
+        hashed = _subtitle("pt-PT", hash_match=True)
+        online = _subtitle("pt-PT", downloads=900)
+        inside = _track("por")
+
+        def choose(subs: list[Subtitle], tracks: list[EmbeddedTrack]) -> app.AutoChoice | None:
+            return app.choose_auto_subtitle(subs, tracks, self.languages)
+
+        self.assertEqual(
+            choose([online, hashed], [inside]), app.AutoChoice(app.AutoSource.HASHED, "pt-pt", hashed)
+        )
+        self.assertEqual(
+            choose([online], [inside]), app.AutoChoice(app.AutoSource.EMBEDDED, "pt-pt", track=inside)
+        )
+        self.assertEqual(choose([online], []), app.AutoChoice(app.AutoSource.SYNCED, "pt-pt", online))
+        # forçadas (só letreiros) e imagem não contam; a língua preferida ganha a uma com hash noutra
+        brazil = _subtitle("pt-BR", hash_match=True)
+        bad_tracks = [_track("por", forced=True), _track("por", text=False)]
+        self.assertEqual(choose([brazil], bad_tracks), app.AutoChoice(app.AutoSource.HASHED, "pt-br", brazil))
+        self.assertEqual(choose([brazil, online], []).source, app.AutoSource.SYNCED)  # type: ignore[union-attr]
+        # sem SDH quando há escolha
+        plain = _track("eng")
+        self.assertEqual(
+            choose([], [_track("eng", hi=True), plain]),
+            app.AutoChoice(app.AutoSource.EMBEDDED, "en", track=plain),
+        )
+        self.assertIsNone(choose([_subtitle("fr")], [_track("fre")]))
+
+    def test_has_subtitle_in(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / "Filme.mkv"
+            video.write_bytes(b"x")
+            self.assertFalse(app.has_subtitle_in(video, "pt-pt"))
+            (Path(folder) / "Filme.pt-BR.srt").write_text("1")
+            self.assertFalse(app.has_subtitle_in(video, "pt-pt"))
+            self.assertTrue(app.has_subtitle_in(video, "pt-br"))
+            (Path(folder) / "Filme.pt.srt").write_text("1")
+            self.assertTrue(app.has_subtitle_in(video, "pt-pt"))
+        self.assertEqual(app.language_tag("pt-pt"), "pt-PT")
+        self.assertEqual(app.language_tag("en"), "en")
