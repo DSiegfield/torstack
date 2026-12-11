@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import tempfile
@@ -551,13 +552,16 @@ class LibraryScan(unittest.TestCase):
             instance = app.App(config)
             video = self._touch(root / "Filmes" / "A" / "A.mkv")
             outside = self._touch(root / "fora.mkv")
-            (root / "Filmes" / "link.mkv").symlink_to(outside)
+            # no Windows sem modo de programador não se criam symlinks: testa-se o resto
+            with contextlib.suppress(OSError):
+                (root / "Filmes" / "link.mkv").symlink_to(outside)
+            linked = (root / "Filmes" / "link.mkv").is_symlink()
             self._touch(root / "Filmes" / "A" / "notas.txt")
 
             self.assertTrue(instance.library_target(str(video)).complete)
             for bad, status in [
                 (str(outside), 403),
-                (str(root / "Filmes" / "link.mkv"), 403),
+                *([(str(root / "Filmes" / "link.mkv"), 403)] if linked else []),
                 (str(root / "Filmes" / ".." / "fora.mkv"), 403),
                 ("Filmes/A/A.mkv", 400),
                 (str(root / "Filmes" / "A" / "notas.txt"), 400),
@@ -981,7 +985,7 @@ class Watched(unittest.TestCase):
             log = app.WatchLog(Path(folder) / "sub" / "watch.jsonl")
             self.assertEqual(log.states(), {})
             log.append(_mpv("/a.mkv", 1, 300))
-            with log.path.open("a") as handle:
+            with log.path.open("a", encoding="utf-8") as handle:
                 handle.write("não é json\n")
                 handle.write('{"source": "outra", "path": "/c.mkv"}\n')
                 handle.write('{"source": "mpv", "path": "/b.mkv", "at": 5, "position": 58, "duration": 60}\n')

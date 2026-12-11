@@ -1,0 +1,54 @@
+# Serviços do torstack em Docker (Windows; no Linux a stack é nativa, com units systemd).
+# A app (torstack_app.py) corre fora, no host: abre o mpv, a pasta e notifica.
+# Ligar/desligar: tools/torstack.ps1 (põe TORSTACK_ROOT, ex.: D:/Torstack).
+# Tudo só em 127.0.0.1, exceto a porta dos peers (6881).
+name: torstack
+
+x-common: &common
+  environment: &env
+    PUID: "1000"
+    PGID: "1000"
+    TZ: Europe/Lisbon
+  # sem restart: a stack liga-se e desliga-se a pedido
+
+services:
+  byparr:
+    # substituto do FlareSolverr (mesma API em /v1): resolve os desafios da Cloudflare
+    image: ghcr.io/thephaseless/byparr:3.1.1
+    container_name: torstack-byparr
+    environment:
+      TZ: Europe/Lisbon
+    ports:
+      - "127.0.0.1:8191:8191"   # só para a pílula de estado da app; o Jackett usa http://byparr:8191
+
+  jackett:
+    <<: *common
+    image: lscr.io/linuxserver/jackett:v0.25.126-ls62
+    container_name: torstack-jackett
+    environment:
+      <<: *env
+      AUTO_UPDATE: "false"
+    volumes:
+      # a app lê a API key e a lista de indexers daqui: ${TORSTACK_ROOT}/config/jackett/Jackett
+      - ${TORSTACK_ROOT:?falta TORSTACK_ROOT}/config/jackett:/config
+    ports:
+      - "127.0.0.1:9117:9117"
+    depends_on:
+      - byparr
+
+  qbittorrent:
+    <<: *common
+    image: lscr.io/linuxserver/qbittorrent:5.3.1_v2.1.3-ls492
+    container_name: torstack-qbittorrent
+    environment:
+      <<: *env
+      WEBUI_PORT: "8080"
+      TORRENTING_PORT: "6881"
+    volumes:
+      - ${TORSTACK_ROOT:?falta TORSTACK_ROOT}/config/qbittorrent:/config
+      # um só mount para Downloads, Filmes e Séries: mudar para a biblioteca é só mudar o nome
+      - ${TORSTACK_ROOT:?falta TORSTACK_ROOT}:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "6881:6881"
+      - "6881:6881/udp"

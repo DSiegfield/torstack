@@ -1,0 +1,49 @@
+# Torstack no Windows
+
+No Linux a stack é nativa (units systemd). No Windows, os três serviços correm em **Docker** e a app corre **nativa** (tem de abrir o mpv, a pasta e mostrar notificações).
+
+| Peça | Onde | Porta |
+|---|---|---|
+| qBittorrent (`lscr.io/linuxserver/qbittorrent`) | container `torstack-qbittorrent` | 127.0.0.1:8080, 6881 tcp/udp (peers) |
+| Jackett (`lscr.io/linuxserver/jackett`) | container `torstack-jackett` | 127.0.0.1:9117 |
+| Byparr (`ghcr.io/thephaseless/byparr`) | container `torstack-byparr` | 127.0.0.1:8191 |
+| app (`torstack_app.py`) | `pythonw` no Windows | 127.0.0.1:8099 |
+
+## Pastas (`TORSTACK_ROOT`, por defeito `D:\Torstack`)
+
+```
+D:\Torstack\
+  Downloads\  Filmes\  Séries\      o qBittorrent vê isto como /data
+  config\qbittorrent\  config\jackett\
+  app\  app.toml, app.log, watch.jsonl, cache\
+```
+
+A app traduz os caminhos do qBittorrent (`/data/...` ↔ `D:/Torstack/...`, secção `[paths]` do `app.toml`) e reescreve os links do proxy do Jackett para `http://jackett:9117` (`[qbittorrent] jackett_url`), porque dentro do container `127.0.0.1` é o próprio qBittorrent.
+
+## Precisa de
+
+- Docker Desktop (o disco do WSL já está em `D:\Docker\wsl`).
+- Python 3.13 (`uv python install 3.13`), mpv e ffmpeg no PATH.
+- Opcional: `uv tool install ffsubsync` (acertar legendas ao áudio).
+
+## Uso
+
+```powershell
+D:\Work\torstack-app\tools\torstack.ps1 setup    # 1.ª vez: pastas, app.toml, password do qBittorrent, Byparr e indexers
+D:\Work\torstack-app\tools\torstack.ps1 install  # atalhos "Torstack" e "Torstack - desligar" no Menu Iniciar
+D:\Work\torstack-app\tools\torstack.ps1 open     # liga tudo e abre http://localhost:8099
+D:\Work\torstack-app\tools\torstack.ps1 off      # para a app e os containers
+D:\Work\torstack-app\tools\torstack.ps1 status
+D:\Work\torstack-app\tools\torstack.ps1 logs
+```
+
+Nada arranca com o Windows. O `off` não desliga o Docker Desktop (pode haver outros containers).
+
+Chaves das legendas e do TMDB: preencher `D:\Torstack\app\app.toml` (ver `app.example.toml`).
+
+## Notas
+
+- qBittorrent: `admin` / `adminadmin`. Se o setup não conseguir entrar, a password temporária está em `docker logs torstack-qbittorrent`.
+- 1337x e EZTV passam pelo Byparr: a 1.ª pesquisa pode levar 1 minuto. O Jackett espera até 120 s (`FlareSolverrMaxTimeout`).
+- A escrita no `D:` passa pela ponte do WSL2: é mais lenta do que um qBittorrent nativo. Se for um problema, instala o qBittorrent nativo e apaga a secção `[paths]` e o `jackett_url` do `app.toml`.
+- Peers: a porta 6881 está atrás do NAT do Docker e do router (sem UPnP). Funciona, só com menos ligações.

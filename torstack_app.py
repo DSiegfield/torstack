@@ -2,13 +2,15 @@
 
 Legendas: OpenSubtitles, SubDL e as faixas que vêm dentro do vídeo.
 
-Só biblioteca padrão. Corre como serviço do torstack.target em http://127.0.0.1:8099.
-Configuração opcional em ~/.config/torstack/app.toml (ver app.example.toml).
-Também vigia os downloads: quando um acaba, avisa (notify-send) e arruma os vídeos na biblioteca.
+Só biblioteca padrão. Corre em http://127.0.0.1:8099: no Linux como serviço do torstack.target,
+no Windows pelo tools/torstack.ps1 (serviços em Docker, ver README-windows.md).
+Configuração opcional em ~/.config/torstack/app.toml, ou em $TORSTACK_HOME/app.toml (ver app.example.toml).
+Também vigia os downloads: quando um acaba, avisa (notificação do sistema) e arruma os vídeos na biblioteca.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import contextlib
 import enum
@@ -22,6 +24,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,16 +42,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import torstack_platform
+from torstack_platform import LaunchError, notify, open_folder, program, run, tool_bin
+
 HOST = "127.0.0.1"
 PORT = 8099
-CONFIG_PATH = Path.home() / ".config/torstack/app.toml"
-JACKETT_CONFIG = Path.home() / ".config/Jackett/ServerConfig.json"
-JACKETT_INDEXERS = Path.home() / ".config/Jackett/Indexers"
+# TORSTACK_HOME junta tudo numa pasta (no Windows, D:\\Torstack\\app); sem ela, as pastas XDG
+_HOME = os.environ.get("TORSTACK_HOME")
+CONFIG_PATH = Path(_HOME) / "app.toml" if _HOME else Path.home() / ".config/torstack/app.toml"
+JACKETT_DIR = Path.home() / ".config/Jackett"
 VIDEOS = Path.home() / "Videos"
 PAGE = Path(__file__).with_name("index.html")
 # o mpv corre este script: ao fechar um vídeo escreve onde ficou (vistos e "Continuar a ver")
 MPV_SCRIPT = Path(__file__).with_name("torstack-watch.lua")
-WATCH_LOG = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "torstack/watch.jsonl"
+WATCH_LOG = (
+    Path(_HOME) / "watch.jsonl"
+    if _HOME
+    else Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "torstack/watch.jsonl"
+)
 # visto: chegou ao fim, ou passou desta parte (o genérico final não conta)
 WATCHED_SHARE = 0.92
 GB = 1024**3
@@ -190,11 +201,63 @@ def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
     return value
 
 
+JACKETT_LOCAL_PREFIXES = ("http://127.0.0.1:9117/", "http://localhost:9117/")
+
+
+@dataclass(frozen=True)
+class PathMap:
+    """Caminhos do qBittorrent num container (/data/...) ↔ os mesmos ficheiros vistos daqui (D:/Torstack/...).
+
+    Vazio (qBittorrent nativo) não muda nada.
+    """
+
+    container: str = ""
+    host: str = ""
+
+    @property
+    def active(self) -> bool:
+        return bool(self.container and self.host)
+
+    def to_host(self, path: str) -> str:
+        if not self.active or not path:
+            return path
+        root = self.container.rstrip("/")
+        if path == root:
+            return str(Path(self.host))
+        if path.startswith(root + "/"):
+            return str(Path(self.host) / path[len(root) + 1 :])
+        return path
+
+    def to_container(self, path: Path) -> str:
+        if not self.active:
+            return str(path)
+        try:
+            relative = path.relative_to(Path(self.host))
+        except ValueError:
+            return str(path)
+        rest = relative.as_posix()
+        root = self.container.rstrip("/")
+        return root if rest == "." else f"{root}/{rest}"
+
+
+def jackett_link_for_qbit(link: str, jackett_url: str) -> str:
+    """Os links do proxy do Jackett apontam para 127.0.0.1, que no container do qBittorrent é ele próprio."""
+    if not jackett_url:
+        return link
+    for prefix in JACKETT_LOCAL_PREFIXES:
+        if link.startswith(prefix):
+            return f"{jackett_url.rstrip('/')}/{link[len(prefix) :]}"
+    return link
+
+
 @dataclass(frozen=True)
 class QbitConfig:
     url: str = "http://127.0.0.1:8080"
     username: str = "admin"
     password: str = "adminadmin"
+    # como o qBittorrent chega ao Jackett (ex.: http://jackett:9117 na rede do Docker); vazio = como nós
+    jackett_url: str = ""
+    paths: PathMap = PathMap()
 
 
 @dataclass(frozen=True)
@@ -303,6 +366,8 @@ class Config:
     subtitles: SubtitlesConfig
     library: LibraryConfig
     jackett_url: str = "http://127.0.0.1:9117"
+    # pasta com o ServerConfig.json (a API key) e os Indexers/ do Jackett
+    jackett_dir: Path = JACKETT_DIR
     tmdb: TmdbConfig = TmdbConfig()
     search: SearchConfig = SearchConfig()
 
@@ -317,6 +382,8 @@ class Config:
         library = _table(data, "library")
         tmdb = _table(data, "tmdb")
         search_prefs = _table(data, "search")
+        jackett = _table(data, "jackett")
+        paths = _table(data, "paths")
         languages = subs.get("languages", list(SubtitlesConfig.languages))
         if not isinstance(languages, list) or not all(isinstance(lang, str) for lang in languages):
             raise ValueError(f"languages tem de ser uma lista de textos em {CONFIG_PATH}")
@@ -325,6 +392,8 @@ class Config:
                 url=_text(qbit, "url", QbitConfig.url),
                 username=_text(qbit, "username", QbitConfig.username),
                 password=_text(qbit, "password", QbitConfig.password),
+                jackett_url=_text(qbit, "jackett_url", ""),
+                paths=PathMap(container=_text(paths, "container", ""), host=_text(paths, "host", "")),
             ),
             subtitles=SubtitlesConfig(
                 api_key=_text(subs, "api_key", ""),
@@ -344,7 +413,8 @@ class Config:
                 ),
                 auto_subtitles=_flag(library, "auto_subtitles", LibraryConfig.auto_subtitles),
             ),
-            jackett_url=_text(_table(data, "jackett"), "url", "http://127.0.0.1:9117"),
+            jackett_url=_text(jackett, "url", "http://127.0.0.1:9117"),
+            jackett_dir=_folder(jackett, "config_dir", JACKETT_DIR),
             tmdb=TmdbConfig(
                 api_key=_text(tmdb, "api_key", "").strip(),
                 language=_text(tmdb, "language", TmdbConfig.language),
@@ -532,9 +602,9 @@ class SearchReply:
     failures: list[IndexerFailure]
 
 
-def jackett_api_key() -> str:
+def jackett_api_key(folder: Path = JACKETT_DIR) -> str:
     try:
-        data = json.loads(JACKETT_CONFIG.read_text(encoding="utf-8-sig"))
+        data = json.loads((folder / "ServerConfig.json").read_text(encoding="utf-8-sig"))
     except FileNotFoundError as error:
         raise AppError(HTTPStatus.SERVICE_UNAVAILABLE, "configuração do Jackett não encontrada") from error
     key = data.get("APIKey") if isinstance(data, dict) else None
@@ -543,16 +613,16 @@ def jackett_api_key() -> str:
     return key
 
 
-def indexers() -> list[str]:
+def indexers(folder: Path = JACKETT_DIR) -> list[str]:
     """Ids dos indexers configurados no Jackett (um .json por indexer)."""
-    return sorted(path.stem for path in JACKETT_INDEXERS.glob("*.json"))
+    return sorted(path.stem for path in (folder / "Indexers").glob("*.json"))
 
 
 def search(config: Config, query: str, category: Category, indexer: str) -> SearchReply:
     """Pesquisa num só indexer: a página pede-os em paralelo e mostra cada um quando chega."""
-    if indexer not in indexers():
+    if indexer not in indexers(config.jackett_dir):
         raise AppError(HTTPStatus.BAD_REQUEST, f"indexer desconhecido: {indexer}")
-    params = [("apikey", jackett_api_key()), ("Query", query)]
+    params = [("apikey", jackett_api_key(config.jackett_dir)), ("Query", query)]
     if category is not Category.ALL:
         params.append(("Category[]", category.value))
     url = f"{config.jackett_url}/api/v2.0/indexers/{indexer}/results?{urllib.parse.urlencode(params)}"
@@ -781,14 +851,25 @@ class Qbit:
                     raise AppError(HTTPStatus.BAD_GATEWAY, f"qBittorrent: {path} deu {error.code}") from error
         raise AssertionError("inalcançável")
 
+    def _here(self, torrent: Torrent) -> Torrent:
+        paths = self._config.paths
+        if not paths.active:
+            return torrent
+        return replace(
+            torrent,
+            save_path=paths.to_host(torrent.save_path),
+            content_path=paths.to_host(torrent.content_path),
+        )
+
     def add(self, link: str) -> None:
+        link = jackett_link_for_qbit(link, self._config.jackett_url)
         reply = self._call("torrents/add", {"urls": link})
         if reply.strip() == b"Fails.":
             raise AppError(HTTPStatus.BAD_GATEWAY, "o qBittorrent não aceitou este torrent")
 
     def torrents(self) -> list[Torrent]:
         return [
-            Torrent.from_json(item)
+            self._here(Torrent.from_json(item))
             for item in _json_list(self._call("torrents/info?sort=added_on&reverse=true"))
         ]
 
@@ -797,7 +878,7 @@ class Qbit:
         found = _json_list(self._call(f"torrents/info?{query}"))
         if not found:
             raise AppError(HTTPStatus.NOT_FOUND, "torrent não encontrado")
-        return Torrent.from_json(found[0])
+        return self._here(Torrent.from_json(found[0]))
 
     def files(self, torrent_hash: str) -> list[TorrentFile]:
         query = urllib.parse.urlencode({"hash": torrent_hash})
@@ -810,13 +891,14 @@ class Qbit:
         self._call(f"torrents/{action.value}", form)
 
     def default_save_path(self) -> Path:
-        return Path(self._call("app/defaultSavePath").decode().strip())
+        return Path(self._config.paths.to_host(self._call("app/defaultSavePath").decode().strip()))
 
     def rename_file(self, torrent_hash: str, old_path: str, new_path: str) -> None:
         self._call("torrents/renameFile", {"hash": torrent_hash, "oldPath": old_path, "newPath": new_path})
 
     def set_location(self, torrent_hash: str, location: Path) -> None:
-        self._call("torrents/setLocation", {"hashes": torrent_hash, "location": str(location)})
+        where = self._config.paths.to_container(location)
+        self._call("torrents/setLocation", {"hashes": torrent_hash, "location": where})
 
     def set_preferences(self, preferences: dict[str, object]) -> None:
         self._call("app/setPreferences", {"json": json.dumps(preferences)})
@@ -1030,8 +1112,10 @@ class SyncJob:
 
 def ffsubsync_path() -> str:
     """O serviço não tem ~/.local/bin no PATH; o ffsubsync vem do `uv tool install ffsubsync`."""
-    found = shutil.which("ffsubsync") or Path.home() / ".local/bin/ffsubsync"
-    if not Path(found).exists():
+    found = program("ffsubsync") or next(
+        (str(path) for name in ("ffsubsync", "ffsubsync.exe") if (path := tool_bin() / name).is_file()), ""
+    )
+    if not found:
         raise AppError(HTTPStatus.NOT_FOUND, "o ffsubsync não está instalado (uv tool install ffsubsync)")
     return str(found)
 
@@ -1300,10 +1384,10 @@ class EmbeddedTrack:
 
 
 def embedded_tracks(video: Path) -> list[EmbeddedTrack]:
-    if shutil.which("ffprobe") is None:
+    if program("ffprobe") is None:
         raise AppError(HTTPStatus.NOT_FOUND, "o ffprobe (ffmpeg) não está instalado")
     try:
-        result = subprocess.run(
+        result = run(
             [
                 "ffprobe",
                 "-v",
@@ -1363,16 +1447,13 @@ def extract_track(video: Path, track: EmbeddedTrack, destination: Path) -> None:
     """Tira a faixa do vídeo com o ffmpeg (sem API). Escreve num temporário e só depois muda o nome."""
     if not track.text:
         raise AppError(HTTPStatus.BAD_REQUEST, f"a faixa {track.codec} é imagem, não dá para passar a texto")
-    if shutil.which("ffmpeg") is None:
+    if program("ffmpeg") is None:
         raise AppError(HTTPStatus.NOT_FOUND, "o ffmpeg não está instalado")
     with tempfile.TemporaryDirectory(prefix="torstack-extract-") as folder:
         output = Path(folder) / f"out{destination.suffix}"
         try:
-            result = subprocess.run(
+            result = run(
                 [
-                    "nice",
-                    "-n",
-                    "10",
                     "ffmpeg",
                     "-nostdin",
                     "-v",
@@ -1383,6 +1464,7 @@ def extract_track(video: Path, track: EmbeddedTrack, destination: Path) -> None:
                     f"0:{track.stream}",
                     str(output),
                 ],
+                low_priority=True,
                 capture_output=True,
                 text=True,
                 timeout=EXTRACT_TIMEOUT,
@@ -1570,7 +1652,7 @@ class WatchLog:
 
     def states(self) -> dict[str, WatchState]:
         try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
         except FileNotFoundError:
             return {}
         events: list[WatchEvent] = []
@@ -1687,28 +1769,18 @@ def plan_placement(torrent_name: str, files: list[TorrentFile], library: Library
 
 
 def launch(argv: list[str]) -> None:
-    """Abre um programa gráfico fora do cgroup do serviço (morre só quando o fecham)."""
+    """Abre um programa gráfico que continua vivo depois de a app parar."""
     try:
-        subprocess.run(
-            ["systemd-run", "--user", "--collect", "--quiet", "--", *argv],
-            timeout=10,
-            check=True,
-            capture_output=True,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise AppError(HTTPStatus.INTERNAL_SERVER_ERROR, f"não consegui abrir {argv[0]}: {error}") from error
+        torstack_platform.launch(argv)
+    except LaunchError as error:
+        raise AppError(HTTPStatus.INTERNAL_SERVER_ERROR, str(error)) from error
 
 
-def notify(title: str, body: str) -> None:
+def show_folder(folder: Path) -> None:
     try:
-        subprocess.run(
-            ["notify-send", "-a", "Torstack", "-i", "folder-download", title, body],
-            timeout=10,
-            check=False,
-            capture_output=True,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        print(f"notify-send falhou: {error}", flush=True)
+        open_folder(folder)
+    except LaunchError as error:
+        raise AppError(HTTPStatus.INTERNAL_SERVER_ERROR, str(error)) from error
 
 
 def prune_empty(folder: Path, stop: Path) -> None:
@@ -1868,7 +1940,11 @@ def scan_library(movies: Path, series: Path, watch: dict[str, WatchState] | None
 
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMAGES = "https://image.tmdb.org/t/p/w342"
-TMDB_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "torstack/tmdb"
+TMDB_CACHE = (
+    Path(_HOME) / "cache/tmdb"
+    if _HOME
+    else Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "torstack/tmdb"
+)
 TMDB_FRESH = 30 * 24 * 3600
 # "não encontrei" também fica guardado, mas menos tempo (pode aparecer depois)
 TMDB_MISS = 7 * 24 * 3600
@@ -2507,8 +2583,9 @@ class App:
                     given = Path(folder) / f"in{subtitle.suffix}"
                     shutil.copyfile(source, given)
                     output = Path(folder) / f"out{subtitle.suffix}"
-                    result = subprocess.run(
-                        ["nice", "-n", "10", program, str(video), "-i", str(given), "-o", str(output)],
+                    result = run(
+                        [program, str(video), "-i", str(given), "-o", str(output)],
+                        low_priority=True,
                         timeout=SYNC_TIMEOUT,
                         capture_output=True,
                         text=True,
@@ -2783,7 +2860,7 @@ class App:
         return f"da net, não deu para acertar ({job.message if job else 'sem resposta'})"
 
     def play(self, torrent_hash: str, index: int | None) -> str:
-        if shutil.which("mpv") is None:
+        if program("mpv") is None:
             raise AppError(HTTPStatus.NOT_FOUND, "o mpv não está instalado")
         videos = self.videos(torrent_hash)
         if not videos:
@@ -2801,11 +2878,11 @@ class App:
         return self.play_target(self.torrent_target(torrent_hash, video.index))
 
     def play_target(self, target: VideoTarget) -> str:
-        if shutil.which("mpv") is None:
+        if program("mpv") is None:
             raise AppError(HTTPStatus.NOT_FOUND, "o mpv não está instalado")
         if not target.complete:
             raise AppError(HTTPStatus.CONFLICT, "o vídeo ainda não acabou de descarregar")
-        argv = ["mpv", "--force-window=immediate", "--save-position-on-quit"]
+        argv = [program("mpv") or "mpv", "--force-window=immediate", "--save-position-on-quit"]
         if MPV_SCRIPT.is_file():
             WATCH_LOG.parent.mkdir(parents=True, exist_ok=True)
             argv += [f"--script={MPV_SCRIPT}", f"--script-opts=torstack-log={WATCH_LOG}"]
@@ -2840,13 +2917,13 @@ class App:
         folder = content if content.is_dir() else content.parent
         if not folder.is_dir():
             raise AppError(HTTPStatus.NOT_FOUND, "a pasta ainda não existe")
-        launch(["xdg-open", str(folder)])
+        show_folder(folder)
         return str(folder)
 
     def open_library(self, raw: str) -> str:
         path = self._in_library(raw)
         folder = path if path.is_dir() else path.parent
-        launch(["xdg-open", str(folder)])
+        show_folder(folder)
         return str(folder)
 
 
@@ -2995,7 +3072,7 @@ class Handler(BaseHTTPRequestHandler):
                 category = Category[params.get("cat", "ALL")]
                 self._json(asdict(search(app.config, query, category, params.get("indexer", ""))))
             case ("GET", "/api/indexers"):
-                self._json(indexers())
+                self._json(indexers(app.config.jackett_dir))
             case ("POST", "/api/add"):
                 link = _str(self._body().get("link"))
                 if not link.startswith(("magnet:", "http://127.0.0.1:9117/", "http://localhost:9117/")):
@@ -3116,6 +3193,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="torstack: página local em http://localhost:8099")
+    parser.add_argument("--log", type=Path, help="escreve o log neste ficheiro (pythonw não tem consola)")
+    args = parser.parse_args()
+    if args.log is not None:
+        args.log.parent.mkdir(parents=True, exist_ok=True)
+        stream = args.log.open("a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = stream
     app = App(Config.load())
     Handler.app = app
     Watcher(app).start()

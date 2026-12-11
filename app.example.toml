@@ -1,13 +1,24 @@
 # Copiar para ~/.config/torstack/app.toml (chmod 600). Tudo é opcional.
+# Com TORSTACK_HOME definido (Windows: D:\Torstack\app), a app lê $TORSTACK_HOME/app.toml e guarda lá
+# a cache e o watch.jsonl. No Windows, o `torstack.ps1 setup` escreve este ficheiro já com o Docker.
 
 [qbittorrent]
 url = "http://127.0.0.1:8080"
 username = "admin"
 password = "adminadmin"
+# Só com o qBittorrent num container: como ele chega ao Jackett (os links do proxy dizem 127.0.0.1)
+# jackett_url = "http://jackett:9117"
+
+[paths]
+# Só com o qBittorrent num container: a pasta dele (/data) e a mesma vista daqui.
+# Vazio = o qBittorrent vê os mesmos caminhos que a app (Linux nativo).
+# container = "/data"
+# host = 'D:/Torstack'
 
 [jackett]
 url = "http://127.0.0.1:9117"
-# api_key: lido de ~/.config/Jackett/ServerConfig.json se faltar
+# pasta com o ServerConfig.json (a API key) e os Indexers/ (um .json por indexer)
+# config_dir = "~/.config/Jackett"
 
 [opensubtitles]
 # Chave em opensubtitles.com > Profile > API consumers. A conta (username/password)
