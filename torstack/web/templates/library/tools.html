@@ -1,0 +1,11 @@
+<div class="lib-tools">
+  <input type="search" data-bind="libQ" data-field data-escape-clears placeholder="Filtrar a biblioteca… (/)" autocomplete="off" aria-label="Filtrar a biblioteca" aria-keyshortcuts="/" data-on:input__debounce.150ms="@post('/library/filter')">
+  <select data-bind="libSort" aria-label="Ordenar" data-on:change="@post('/library/filter')">
+    {% for sort, label in sorts.items() %}
+    <option value="{{ sort.name }}">{{ label }}</option>
+    {% endfor %}
+  </select>
+  <button type="button" class="chip" data-attr:aria-pressed="String($libUnseen)" data-on:click="$libUnseen = !$libUnseen; @post('/library/filter')">Por ver</button>
+  <button type="button" class="chip" data-attr:aria-pressed="String($libNoSubs)" data-on:click="$libNoSubs = !$libNoSubs; @post('/library/filter')">Sem legendas</button>
+  <button type="button" data-on:click="@post('/library/open')">Atualizar</button>
+</div>

@@ -1,0 +1,15 @@
+{% set view = panel.view() %}
+<div id="downloads-panel">
+  {% if view.message %}<div class="empty">{{ view.message }}</div>{% endif %}
+  <div class="cards">
+    {% for card in view.active %}{% include "downloads/card.html" %}{% endfor %}
+  </div>
+  {% if view.done %}
+  <details class="done" id="done"{{ ' open' if panel.done_open }} data-preserve-attr="open" data-on:toggle="@post('/torrents/done-open/' + el.open)">
+    <summary>Recentes · {{ view.done | length }}</summary>
+    <div class="cards">
+      {% for card in view.done %}{% include "downloads/card.html" %}{% endfor %}
+    </div>
+  </details>
+  {% endif %}
+</div>

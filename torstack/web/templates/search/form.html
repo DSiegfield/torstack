@@ -1,0 +1,9 @@
+<form class="search" data-on:submit="@post('/search')">
+  <input type="search" data-bind="q" data-field placeholder="Pesquisar torrents… (/)" autofocus autocomplete="off" aria-label="Pesquisar torrents" aria-keyshortcuts="/">
+  <select data-bind="cat" aria-label="Categoria" data-on:change="@post('/search/category')">
+    {% for category, label in categories.items() %}
+    <option value="{{ category.name }}">{{ label }}</option>
+    {% endfor %}
+  </select>
+  <button class="primary" type="submit">Pesquisar</button>
+</form>

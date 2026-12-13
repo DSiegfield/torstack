@@ -1,0 +1,39 @@
+{% import "macros.html" as ui %}
+{% set session = panel.session %}
+{% set results = panel.results() %}
+<div id="search-panel">
+  {% if panel.recent %}
+  <div class="recent">
+    <span class="label">Recentes:</span>
+    {%- for recent in panel.recent %}
+    {% set category = panel.categories[recent.category] %}
+    <button type="button" class="chip small" data-on:click="@post('/search/recent/{{ loop.index0 }}')" title="{{ recent.query }} · {{ category }}">{{ recent.query }}{% if recent.category.name != "ALL" %}<small>{{ category }}</small>{% endif %}</button>
+    {%- endfor %}
+    <button type="button" class="link" data-on:click="@post('/search/recent/clear'); document.querySelector('[data-field]').focus()">limpar</button>
+  </div>
+  {% endif %}
+  <p class="note{{ ' bad' if session and session.error }}">{{ panel.note(results.visible | length) }}</p>
+  {% if session and session.sources %}
+  <div class="sources" aria-label="Fontes">
+    {% for name, source in session.sources.items() %}
+    {% set past = panel.history(source.health) %}
+    {% set url = "/search/retry/" ~ (name | segment) %}
+    {% if source.state == panel.states.WAITING %}
+    <span class="source" title="{{ past or 'As que passam pela Cloudflare demoram 1-3 min' }}">{{ name }} …</span>
+    {% elif source.state == panel.states.PAUSED %}
+    {{ ui.paused_source(source.health, url, past) }}
+    {% elif source.state == panel.states.ANSWERED %}
+    <span class="source ok" title="{{ joined(source.seconds ~ ' s', past) }}">{{ name }} ✓ {{ source.count }}</span>
+    {% else %}
+    <button type="button" class="source bad" data-on:click="@post('{{ url }}')" title="{{ source.error }} · clica para repetir">{{ name }} ✕ repetir</button>
+    {% endif %}
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% if session and session.pool.items %}
+  <div class="filters">{% with with_tags = True %}{% include "search/filters.html" %}{% endwith %}</div>
+  {% endif %}
+  {% if results.best %}{% include "search/best.html" %}{% endif %}
+  {% if results.visible %}{% include "search/table.html" %}{% endif %}
+  {% if results.hidden %}{% include "search/hidden.html" %}{% endif %}
+</div>

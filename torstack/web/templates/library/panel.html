@@ -1,0 +1,41 @@
+{% import "macros.html" as ui %}
+{% set view = panel.view() %}
+{% macro grid(tiles, empty) %}
+<div class="grid">
+  {% for tile in tiles %}
+  <button type="button" class="tile{{ ' seen' if tile.seen }}" id="l-{{ tile.id }}" data-on:click="@post('/library/title/{{ tile.id }}')"{% if tile.info and tile.info.overview %} title="{{ tile.info.overview }}"{% endif %}>
+    <div class="img">{% if tile.info and tile.info.poster %}{{ ui.image(tile.info) }}{% else %}<span class="ph">{{ tile.title }}</span>{% endif %}</div>{{ ui.watch_bar(tile.progress) }}
+    <div class="cap">{{ tile.title }}
+      {%- if tile.info %}<small>{{ joined(tile.info.year | default("", true) | string, ui.stars(tile.info) | string) }}</small>{% endif -%}
+      <small>{{ tile.extra }}</small>
+      {%- if tile.flags %}<span class="flags">{% for flag in tile.flags %}<span class="badge{{ ' have' if flag == 'visto' }}">{{ flag }}</span>{% endfor %}</span>{% endif -%}
+    </div>
+  </button>
+  {% else %}
+  <div class="empty">{{ empty }}</div>
+  {% endfor %}
+</div>
+{% endmacro %}
+<div id="library-panel">
+  <p class="note">{{ view.note if view }}</p>
+  {% if view and view.continues %}
+  <div>
+    <h2>Continuar a ver</h2>
+    <div class="cards cont-list">
+      {% for item in view.continues %}
+      {% set url = "/library/video/" ~ (item.video.path | short_id) %}
+      <div class="card cont">
+        <div class="row">
+          <div class="name">{{ item.label }}<small>{{ item.video | watch_note if item.resume else "próximo episódio" }}</small></div>
+          <button class="small primary" data-on:click="@post('{{ url }}/play')">{{ "Continuar" if item.resume else "Ver" }}</button>
+          <button class="small" data-on:click="@post('{{ url }}/watched/true')" title="Marcar como visto">Visto</button>
+        </div>{{ ui.watch_bar(item.video | progress) }}</div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+  <h2>Filmes</h2>
+  {{ grid(view.movies if view else [], view.no_movies if view else "A carregar…") }}
+  <h2>Séries</h2>
+  {{ grid(view.series if view else [], view.no_series if view else "A carregar…") }}
+</div>

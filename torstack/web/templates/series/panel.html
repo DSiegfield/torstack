@@ -1,0 +1,44 @@
+{% import "macros.html" as ui %}
+{% set show = panel.show %}
+{% set session = panel.session %}
+<div id="series-panel">
+  <p class="note{{ ' bad' if panel.bad }}">{{ panel.note }}</p>
+  {% if panel.matches %}{% include "series/matches.html" %}{% endif %}
+  {% if show %}
+  {% set season = panel.season() %}
+  <div>
+    <div class="card media">
+      {% if show.info %}
+      {{ ui.poster(show.info) }}<div class="body"><div class="row"><div class="name">{{ panel.media_name(show.info) }}</div></div><div class="about">{{ ui.facts(show.info, False) }}</div></div>
+      {% else %}
+      <div class="body"><div class="row"><div class="name">{{ show.name }}</div>
+        <button class="small"{{ ' disabled' if panel.season_number <= 1 }} data-on:click="@post('/series/season/{{ [panel.season_number - 1, 1] | max }}')">← T{{ panel.season_number - 1 }}</button>
+        <button class="small" data-on:click="@post('/series/season/{{ panel.season_number + 1 }}')">T{{ panel.season_number + 1 }} →</button></div></div>
+      {% endif %}
+    </div>
+    <div class="seasons">
+      {%- for chip in panel.chips() -%}
+      <button type="button" class="chip small" aria-pressed="{{ 'true' if chip.current else 'false' }}" title="{{ chip.title }}" data-on:click="@post('/series/season/{{ chip.number }}')">T{{ chip.number }}<small>{{ chip.what }}</small></button>
+      {%- endfor -%}
+    </div>
+    <p class="note{{ ' bad' if session and session.error }}">{{ season.note }}</p>
+    {% if session and session.paused %}
+    <div class="sources" aria-label="Fontes em pausa">
+      {% for health in session.paused %}
+      {{ ui.paused_source(health, "/series/%d/retry/%s" % (session.id, health.name | segment), panel.history(health)) }}
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if season.any_hits %}
+    <div class="filters">
+      {% with with_tags = False %}{% include "search/filters.html" %}{% endwith %}
+      {% set count = season.missing | length %}
+      {% if count %}
+      <button type="button" class="small" data-on:click="confirm('Descarregar {{ count }} episódio{{ 's' if count > 1 }} (a versão com mais seeders de cada, com os filtros de cima)?') && @post('/series/{{ session.id }}/missing')">Descarregar os que faltam ({{ count }})</button>
+      {% endif %}
+    </div>
+    {% endif %}
+    {% include "series/episodes.html" %}
+  </div>
+  {% endif %}
+</div>

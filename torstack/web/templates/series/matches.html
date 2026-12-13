@@ -1,0 +1,11 @@
+<div class="cards" id="series-matches">
+  {% for pick in panel.matches %}
+  {% set info = pick.info %}
+  <div class="card media">
+    {{ ui.poster(info) }}
+    <div class="body"><div class="row"><div class="name">{{ info.title }}{{ " (%d)" % info.year if info.year }}{% if pick.owned %}<span class="badges"><span class="badge have">na biblioteca</span></span>{% endif %}</div>
+      <button class="small primary" data-on:click="@post('/series/open/{{ info.tmdb_id }}')">Escolher</button></div>
+      <div class="about"><div class="facts">{{ joined(info.english if info.english != info.title else "", ui.stars(info) | string) }}</div>{% if info.overview %}<p>{{ info.overview }}</p>{% endif %}</div></div>
+  </div>
+  {% endfor %}
+</div>

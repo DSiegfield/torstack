@@ -1,0 +1,9 @@
+<div id="play-panel">
+  <h3 id="play-title">Ver</h3>
+  <p class="note">{{ panel.name }}</p>
+  <div class="videos">
+    {% for choice in panel.choices %}
+    <button data-on:click="@post('/play/{{ loop.index0 }}')"{{ ' disabled' if not choice.ready }}>{{ choice.label }}</button>
+    {% endfor %}
+  </div>
+</div>

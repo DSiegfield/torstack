@@ -1,0 +1,28 @@
+<div class="table-wrap" id="results">
+  <table>
+    <thead><tr>
+      <th data-on:click="@post('/search/sort/title')">Nome</th>
+      <th data-on:click="@post('/search/sort/size')">Tamanho</th>
+      <th data-on:click="@post('/search/sort/seeders')" title="Seeders / leechers">S / L</th>
+      <th data-on:click="@post('/search/sort/published')">Data</th>
+      <th data-on:click="@post('/search/sort/score')" title="A nota que escolhe a &quot;melhor escolha&quot; (passa o rato por cima de cada uma)">Nota</th>
+      <th></th>
+    </tr></thead>
+    <tbody>
+      {% for found in results.visible %}
+      {% set result = found.result %}
+      {% set rejections = result.rating.rejections | join("; ") %}
+      {% set url = "/search/%d/%d" % (session.id, found.id) %}
+      <tr id="r-{{ session.id }}-{{ found.id }}">
+        <td class="title">{{ result.title }}{{ ui.badges(result) }}<small>{{ joined(found.trackers | join(", "), result.category) }}
+          {%- if result.resolution.value and rejections %} · <span class="reject">{{ rejections }}</span>{% endif %}</small></td>
+        <td class="num">{{ result.size | size }}</td>
+        <td class="num">{{ ui.seeds(result) }}</td>
+        <td class="num">{{ result.published | ago }}</td>
+        <td class="num" title="{{ panel.rating_text(result) }}">{% if rejections %}<span class="reject">✕</span>{% else %}{{ result.rating.score | whole }}{% endif %}</td>
+        <td class="actions">{% if panel.tmdb %}<button class="small" data-on:click="@post('{{ url }}/info')">Info</button> {% endif %}{{ ui.add_button(found, url ~ "/add") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

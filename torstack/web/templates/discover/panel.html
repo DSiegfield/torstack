@@ -1,0 +1,35 @@
+{% import "macros.html" as ui %}
+<div id="discover-panel">
+  <div class="filters">
+    <span>
+      {%- for kind, label in panel.kinds.items() %}
+      <button type="button" class="chip small" aria-pressed="{{ 'true' if kind == panel.kind and not panel.similar_to else 'false' }}" data-on:click="@post('/discover/kind/{{ kind.value }}')">{{ label }}</button>
+      {%- endfor -%}
+    </span>
+    <span>
+      {%- for chart in panel.charts %}
+      <button type="button" class="chip small" aria-pressed="{{ 'true' if chart == panel.chart and not panel.similar_to else 'false' }}" data-on:click="@post('/discover/chart/{{ chart.value }}')">{{ panel.chart_name(chart) }}</button>
+      {%- endfor -%}
+    </span>
+  </div>
+  {% if not panel.tmdb %}
+  <p class="note warn">Descobrir usa o TMDB: falta a chave em [tmdb] api_key no {{ panel.config_path }} (grátis em themoviedb.org &gt; Definições &gt; API).</p>
+  {% elif panel.error %}
+  <p class="note bad">{{ panel.error }}</p>
+  {% elif panel.loading %}
+  <p class="note">{{ "A procurar parecidos com %s…" | format(panel.similar_to.title) if panel.similar_to else "A carregar…" }}</p>
+  {% elif panel.similar_to %}
+  <p class="note">{{ "Parecidos com" if panel.items else "O TMDB não tem sugestões para" }} <b>{{ panel.similar_to.title }}</b> · <button type="button" class="link" data-on:click="@post('/discover/back')">voltar a {{ panel.chart_name(panel.chart) }}</button></p>
+  {% else %}
+  <p class="note"></p>
+  {% endif %}
+  <div class="grid">
+    {% for pick in panel.items %}
+    <button type="button" class="tile" id="d-{{ pick.info.kind.value }}-{{ pick.info.tmdb_id }}" data-on:click="@post('/discover/pick/{{ pick.info.tmdb_id }}')">
+      <div class="img">{{ ui.image(pick.info) }}</div>
+      <div class="cap">{{ pick.info.title }}<small>{{ joined(pick.info.year | default("", true) | string, ui.stars(pick.info) | string, "na biblioteca" if pick.owned else "") }}</small></div>
+    </button>
+    {% endfor %}
+  </div>
+  <p style="text-align:center;margin:16px 0 0">{% if panel.more %}<button type="button" data-on:click="@post('/discover/more')">Mais</button>{% endif %}</p>
+</div>

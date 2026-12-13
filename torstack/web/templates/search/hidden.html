@@ -1,0 +1,14 @@
+{% set count = results.hidden | length %}
+<details class="hidden-results" id="hidden-results" data-preserve-attr="open">
+  <summary>{{ count }}{{ " (os %d com mais seeders)" % panel.hidden_max if count > panel.hidden_max }} escondidos pelos filtros</summary>
+  <div class="table-wrap"><table><tbody>
+    {% for found in results.hidden[:panel.hidden_max] %}
+    <tr id="h-{{ session.id }}-{{ found.id }}">
+      <td class="title">{{ found.result.title }}{{ ui.badges(found.result) }}<small><span class="reject">{{ panel.why_hidden(found) }}</span> · {{ found.trackers | join(", ") }}</small></td>
+      <td class="num">{{ found.result.size | size }}</td>
+      <td class="num">{{ found.result.seeders }} / {{ found.result.peers }}</td>
+      <td class="actions">{{ ui.add_button(found, "/search/%d/%d/add" % (session.id, found.id)) }}</td>
+    </tr>
+    {% endfor %}
+  </tbody></table></div>
+</details>

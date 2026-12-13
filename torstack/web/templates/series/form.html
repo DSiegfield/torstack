@@ -1,0 +1,9 @@
+<form class="search series-form" data-on:submit="@post('/series/find')">
+  {# a primeira vez que se abre a vista, o cursor vai logo para o nome #}
+  <input type="search" data-bind="seriesQ" data-field placeholder="Nome da série… (/)" autocomplete="off" aria-label="Nome da série" aria-keyshortcuts="/"
+         data-effect="$view == 'series' && !$_seriesSeen && ($_seriesSeen = true, $seriesQ || requestAnimationFrame(() => el.focus()))">
+  {% if not tmdb %}
+  <input type="number" data-bind="seriesSeason" min="1" max="99" aria-label="Temporada" title="Temporada">
+  {% endif %}
+  <button class="primary" type="submit">Procurar</button>
+</form>

@@ -1,0 +1,30 @@
+/* Pesquisa e downloads. */
+form.search { display: flex; gap: 8px; flex-wrap: wrap; }
+.seed { color: var(--good); } .seed.low { color: var(--warn); } .seed.none { color: var(--bad); }
+.recent { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 8px 0 0; }
+.recent .label { color: var(--muted); font-size: 13px; }
+.recent .chip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent .chip small { color: var(--muted); margin-left: 4px; }
+.recent .chip:hover small { color: inherit; }
+button.link { background: none; border: 0; color: var(--muted); padding: 2px 4px; font-size: 12px; text-decoration: underline; }
+.card.best { border-color: rgb(122 162 247 / .55); margin: 0 0 10px; }
+.card.best .label { display: block; color: var(--accent); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .8px; }
+.meta .auto { color: var(--warn); }
+.sources { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 0; }
+.source { font-size: 12px; padding: 2px 9px; border-radius: 99px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
+.source.ok { color: var(--good); }
+.source.bad { color: var(--bad); }
+.source.paused { color: var(--warn); }
+.factors { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+.factor { font-size: 12px; padding: 1px 7px; border-radius: 4px; background: var(--panel-2); color: var(--muted); }
+.factor b { color: var(--good); font-weight: 600; }
+.factor.minus b { color: var(--bad); }
+details.hidden-results { margin: 8px 0 0; }
+details.hidden-results summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.reject { color: var(--warn); }
+.card.blocked { border-color: rgb(247 118 142 / .55); }
+.safety { margin-top: 6px; font-size: 13px; color: var(--warn); word-break: break-word; }
+.blocked .safety { color: var(--bad); }
+details.done { margin-top: 18px; }
+details.done > summary { cursor: pointer; color: var(--muted); font-size: 15px; font-weight: 600; text-transform: uppercase; letter-spacing: .8px; margin-bottom: 10px; }
+details.done .card { padding: 8px 12px; }

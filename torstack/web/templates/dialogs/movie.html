@@ -1,0 +1,7 @@
+<p class="meta">{{ movie.status }}</p>{{ ui.watch_bar(movie.single | progress) if movie.single }}
+<div class="pick-line">
+  <button class="primary" data-on:click="{{ '$dlgInfo = false; ' if movie.single }}@post('{{ url }}/play')">{{ "Continuar" if movie.resume else "Ver" }}</button>
+  <button data-on:click="@post('{{ url }}/subtitles')">Legendas</button>
+  <button data-on:click="@post('{{ url }}/folder')">Abrir pasta</button>
+  {{ watched_button(url, movie.all_seen, "Marcar como visto") }}
+</div>

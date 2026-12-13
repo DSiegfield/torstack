@@ -1,0 +1,41 @@
+{% import "macros.html" as ui %}
+{% macro about(reply) %}
+{% if reply.info %}{{ ui.info_box(reply.info) }}
+{% else %}<div class="info-box"><div class="about">{% if panel.tmdb %}<p class="note">{{ "Não encontrei isto no TMDB." if reply.ready else "A procurar no TMDB…" }}</p>{% endif %}</div></div>
+{% endif %}
+{% endmacro %}
+{% macro watched_button(url, all_seen, label) -%}
+<button class="small" data-on:click="@post('{{ url }}/watched/{{ 'false' if all_seen else 'true' }}')">{{ "Marcar como não visto" if all_seen else label }}</button>
+{%- endmacro %}
+<div id="info-panel">
+{% if panel.release %}
+  <h3 id="info-title">{{ panel.release }}</h3>
+  {% set reply = panel.release_info() %}
+  {% if reply.info %}{{ ui.info_box(reply.info) }}
+  {% else %}<p class="note">{{ "Não encontrei isto no TMDB." if reply.ready else "A procurar no TMDB…" }}</p>{% endif %}
+  <div class="pick-line"></div>
+{% elif panel.pick %}
+  {% set info = panel.pick.info %}
+  {% set url = "/discover/pick/%d" % info.tmdb_id %}
+  <h3 id="info-title">{{ panel.media_name(info) }}</h3>
+  {{ ui.info_box(info, False) }}
+  <div class="pick-line">
+    {% if panel.pick.owned %}<span class="badge have">na biblioteca</span>{% endif %}
+    <button class="primary" data-on:click="$dlgInfo = false; $view = '{{ 'series' if info.kind.value == 'series' else 'downloads' }}'; @post('{{ url }}/search')">{{ "Temporadas e episódios" if info.kind.value == "series" else "Procurar torrents" }}</button>
+    <button data-on:click="$dlgInfo = false; @post('{{ url }}/similar')">Parecidos</button>
+  </div>
+{% elif panel.title_id %}
+  {% set title = panel.title() %}
+  {% if not title %}
+  <h3 id="info-title">Info</h3>
+  <p class="note">Já não está na biblioteca.</p>
+  {% else %}
+  {% set url = "/library/title/" ~ panel.title_id %}
+  {% set movie = panel.movie(title) %}
+  {% set series = panel.series(title) %}
+  <h3 id="info-title">{{ title.title }}</h3>
+  {{ about(panel.title_info(title)) }}
+  {% if movie %}{% include "dialogs/movie.html" %}{% else %}{% include "dialogs/series.html" %}{% endif %}
+  {% endif %}
+{% endif %}
+</div>

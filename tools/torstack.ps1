@@ -11,7 +11,8 @@
   torstack.ps1 logs     últimas linhas do log da app
   torstack.ps1 install  atalhos "Torstack" e "Torstack - desligar" no Menu Iniciar
 
-  Pasta dos dados: $env:TORSTACK_ROOT (por defeito D:\Torstack). Nada arranca com o Windows.
+  Pasta dos dados: $env:TORSTACK_ROOT (por defeito D:\Torstack). Porta da app: $env:TORSTACK_PORT (8099).
+  Nada arranca com o Windows.
 #>
 param(
     [Parameter(Position = 0)]
@@ -27,17 +28,18 @@ $AppHome = Join-Path $Root 'app'
 $Compose = Join-Path $Repo 'docker\compose.yml'
 $PidFile = Join-Path $AppHome 'app.pid'
 $LogFile = Join-Path $AppHome 'app.log'
-$Url = 'http://localhost:8099'
+$Port = if ($env:TORSTACK_PORT) { [int]$env:TORSTACK_PORT } else { 8099 }
+$Url = "http://localhost:$Port"
 
 $env:TORSTACK_ROOT = ($Root -replace '\\', '/')
 $env:TORSTACK_HOME = $AppHome
 $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
 
-function Test-Port([int]$Port) {
+function Test-Port([int]$Number) {
     $client = New-Object System.Net.Sockets.TcpClient
     try {
-        $client.ConnectAsync('127.0.0.1', $Port).Wait(500) -and $client.Connected
+        $client.ConnectAsync('127.0.0.1', $Number).Wait(500) -and $client.Connected
     } catch { $false } finally { $client.Dispose() }
 }
 
@@ -69,6 +71,12 @@ function Get-Python {
     $found.Trim()
 }
 
+function Update-Venv {
+    # o .venv do repo com as versões do uv.lock; --inexact não tira as ferramentas de desenvolvimento
+    uv sync --project $Repo --frozen --no-dev --inexact --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'O uv sync falhou (ver acima).' }
+}
+
 function Get-AppProcess {
     if (-not (Test-Path $PidFile)) { return $null }
     $id = [int](Get-Content $PidFile -Raw)
@@ -80,15 +88,16 @@ function Get-AppProcess {
 
 function Start-App {
     if (Get-AppProcess) { return }
-    if (Test-Port 8099) { throw 'Já há outra coisa na porta 8099.' }
+    if (Test-Port $Port) { throw "Já há outra coisa na porta $Port." }
+    Update-Venv
     New-Item -ItemType Directory -Force $AppHome | Out-Null
     # pythonw: sem consola nenhuma; a app escreve o log ela própria (--log)
-    $pythonw = Join-Path (Split-Path -Parent (Get-Python)) 'pythonw.exe'
+    $pythonw = Join-Path $Repo '.venv\Scripts\pythonw.exe'
     $process = Start-Process -FilePath $pythonw -PassThru -WorkingDirectory $Repo `
-        -ArgumentList @('-X', 'utf8', "`"$(Join-Path $Repo 'torstack_app.py')`"", '--log', "`"$LogFile`"")
+        -ArgumentList @('-X', 'utf8', "`"$(Join-Path $Repo 'torstack_app.py')`"", '--port', $Port, '--log', "`"$LogFile`"")
     Set-Content -Path $PidFile -Value $process.Id -Encoding ascii
     $deadline = (Get-Date).AddSeconds(15)
-    while (-not (Test-Port 8099)) {
+    while (-not (Test-Port $Port)) {
         if ($process.HasExited -or (Get-Date) -gt $deadline) {
             throw "A app não arrancou: ver $LogFile"
         }
@@ -122,7 +131,7 @@ function Show-Status {
     } else {
         Write-Host 'Docker Desktop: desligado'
     }
-    foreach ($pair in @(@('qBittorrent', 8080), @('Jackett', 9117), @('Byparr', 8191), @('app', 8099))) {
+    foreach ($pair in @(@('qBittorrent', 8080), @('Jackett', 9117), @('Byparr', 8191), @('app', $Port))) {
         $state = if (Test-Port $pair[1]) { 'no ar' } else { 'parado' }
         Write-Host ('{0,-12} :{1,-5} {2}' -f $pair[0], $pair[1], $state)
     }

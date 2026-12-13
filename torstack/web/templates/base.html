@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="pt-PT" data-nonce="{{ nonce }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Torstack</title>
+<link rel="icon" href="/static/icon.svg">
+{% for sheet in ("base", "components", "search", "library", "series") %}
+<link rel="stylesheet" href="/static/css/{{ sheet }}.css">
+{% endfor %}
+<script type="module" src="/static/vendor/datastar.js" nonce="{{ nonce }}"></script>
+<script type="module" src="/static/js/keys.js"></script>
+</head>
+{# os sinais do servidor; a vista vem do endereço (#biblioteca…) #}
+<body data-signals="{{ signals | tojson | forceescape }}"
+      data-signals:view="{{ hashes | tojson | forceescape }}[location.hash.slice(1)] || 'downloads'"
+      data-effect="($view != 'downloads' || location.hash) && history.replaceState(null, '', '#' + (Object.entries({{ hashes | tojson | forceescape }}).find((pair) => pair[1] == $view) || [''])[0])"
+      data-on:focus__window="$view == 'library' && @post('/library/refresh')">
+<main>
+  <header>
+    <h1>Torstack</h1>
+    <div class="pills" id="pills"></div>
+    <nav class="tabs" aria-label="Vistas">
+      {% for view in views %}
+      <button type="button" data-tab="{{ loop.index }}" title="Tecla {{ loop.index }}" aria-keyshortcuts="{{ loop.index }}"
+              data-attr:aria-current="$view == '{{ view.value }}' ? 'page' : 'false'"
+              data-on:click="$view = '{{ view.value }}'; @post('/view/{{ view.value }}')">{{ view.label }}</button>
+      {% endfor %}
+    </nav>
+  </header>
+  {# um só stream por página: o servidor manda por aqui cada bocado que muda #}
+  <p class="note bad" style="display: none" data-show="$_offline"
+     data-init="@get('/events', {retry: 'always', retryInterval: 2000, retryScaler: 1, retryMaxCount: Infinity})"
+     data-on:datastar-fetch="if (evt.detail.el === el) { if (evt.detail.type == 'retrying') $_offline = !document.hidden; else if (evt.detail.type.startsWith('datastar-patch')) $_offline = false }">A app não responde. A tentar outra vez…</p>
+  <section data-show="$view == 'downloads'">
+    {% include "search/form.html" %}
+    <div id="search-panel"></div>
+    <h2>Downloads</h2>
+    <div id="downloads-panel"><div class="empty">A carregar…</div></div>
+  </section>
+  <section data-show="$view == 'library'" style="display: none"
+           data-init="$view != 'downloads' && @post('/view/' + $view)">
+    {% include "library/tools.html" %}
+    <div id="library-panel"></div>
+  </section>
+  <section data-show="$view == 'series'" style="display: none">
+    {% include "series/form.html" %}
+    <div id="series-panel"></div>
+  </section>
+  <section data-show="$view == 'discover'" style="display: none">
+    <div id="discover-panel"></div>
+  </section>
+</main>
+
+{% include "dialogs/shells.html" %}
+<div id="toast" role="status"></div>
+</body>
+</html>

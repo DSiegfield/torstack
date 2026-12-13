@@ -1,0 +1,44 @@
+{% macro hit_row(hit) %}
+{% set result = hit.found.result %}
+<tr>
+  <td class="title">{{ result.title }}{{ ui.badges(result) }}<small>{{ panel.span(hit) }} · {{ hit.found.trackers | join(", ") }}</small></td>
+  <td class="num">{{ result.size | size }}</td>
+  <td class="num">{{ ui.seeds(result) }}</td>
+  <td class="num">{{ result.published | ago }}</td>
+  <td class="actions">{{ ui.add_button(hit.found, "/series/%d/%d/add" % (session.id, hit.found.id)) }}</td>
+</tr>
+{% endmacro %}
+{% if season.packs %}
+<div>
+  <h2>Temporada inteira</h2>
+  <div class="table-wrap"><table><tbody>{% for hit in season.packs %}{{ hit_row(hit) }}{% endfor %}</tbody></table></div>
+</div>
+{% endif %}
+<h2>Episódios</h2>
+<div class="table-wrap" id="season-episodes">
+  {% for row in season.rows %}
+  {% set best = row.best %}
+  {% set expanded = row.number in panel.expanded %}
+  <div class="ep{{ ' owned' if row.owned }}{{ ' future' if row.future }}" id="ep-{{ panel.season_number }}-{{ row.number }}">
+    <span class="num-ep">E{{ "%02d" % row.number }}</span>
+    <div class="what">{% if row.known %}{{ row.known.name }}<small>{{ row.facts }}</small>{% elif best %}{{ best.found.result.title }}{% endif %}</div>
+    <div class="acts">
+      {% if row.owned %}
+      {% elif best %}<span class="best">{{ ui.badges(best.found.result) }} <small>{{ best.found.result.size | size }} · {{ best.found.result.seeders }} seeders</small></span>
+      {% elif row.only_hidden %}<span class="note" style="margin:0">nenhum com estes filtros</span>
+      {% endif %}
+      {% if not row.future %}
+        {% if row.owned %}<span class="badge have">na biblioteca</span>{% endif %}
+        {% if best %}{{ ui.add_button(best.found, "/series/%d/%d/add" % (session.id, best.found.id), "small" if row.owned else "small primary") }}{% endif %}
+        {% if row.options | length > 1 %}<button class="small" data-on:click="@post('/series/options/{{ row.number }}')" aria-expanded="{{ 'true' if expanded else 'false' }}">+{{ row.options | length - 1 }}</button>{% endif %}
+        {% if session %}<button class="small" data-on:click="@post('/series/{{ session.id }}/episode/{{ row.number }}')"{{ ' disabled' if session.is_searching(row.number) }} title="Procurar só este episódio">Procurar</button>{% endif %}
+      {% endif %}
+    </div>
+    {% if expanded %}
+    <div class="more"><div class="table-wrap"><table><tbody>{% for hit in row.options[1:panel.options_max] %}{{ hit_row(hit) }}{% endfor %}</tbody></table></div></div>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="empty">{{ "A procurar…" if session and session.waiting else "Nenhum episódio desta temporada nos torrents." }}</div>
+  {% endfor %}
+</div>

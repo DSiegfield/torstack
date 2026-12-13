@@ -1,0 +1,15 @@
+/* Séries. */
+.series-form input[type=number] { width: 110px; }
+.seasons { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0 4px; }
+.seasons .chip small { margin-left: 4px; opacity: .8; }
+.ep { display: grid; grid-template-columns: 3.2em minmax(0, 1fr) auto; gap: 4px 10px; align-items: center;
+  padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.ep:last-child { border-bottom: 0; }
+.ep .what { min-width: 0; word-break: break-word; }
+.ep .what small, .ep .best small { color: var(--muted); display: block; }
+.ep .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+.ep .more { grid-column: 2 / -1; }
+.ep .more table { font-size: 13px; }
+.ep.owned .num-ep { background: rgb(158 206 106 / .2); color: var(--good); }
+.ep.future { opacity: .55; }
+.num-ep { font-size: 12px; padding: 1px 6px; border-radius: 4px; background: var(--panel-2); text-align: center; font-variant-numeric: tabular-nums; }

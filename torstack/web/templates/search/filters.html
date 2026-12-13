@@ -1,0 +1,17 @@
+{# os mesmos filtros na pesquisa e nas séries #}
+<select data-bind="res" aria-label="Resolução" data-on:change="@post('/filters')">
+  <option value="UNKNOWN">Todas as resoluções</option>
+  <option value="UHD">2160p</option>
+  <option value="FULL_HD">1080p</option>
+  <option value="HD">720p</option>
+  <option value="SD">SD</option>
+</select>
+{% if with_tags %}
+<span>
+  {%- for tag in panel.tags %}
+  <button type="button" class="chip small" data-attr:aria-pressed="String($tags.{{ tag.name }})" data-on:click="$tags.{{ tag.name }} = !$tags.{{ tag.name }}; @post('/filters')">{{ tag.value }}</button>
+  {%- endfor -%}
+</span>
+{% endif %}
+<label><input type="checkbox" data-bind="hideCam" data-on:change="@post('/filters')"> esconder CAM</label>
+<label><input type="checkbox" data-bind="showDead" data-on:change="@post('/filters')"> mostrar 0 seeders</label>

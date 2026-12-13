@@ -1,0 +1,5 @@
+<div class="pills" id="pills">
+  {%- for pill in panel.pills() -%}
+  <span class="pill {{ pill.light.value }}" title="{{ pill.detail }}">{{ joined(pill.name, pill.note) }}</span>
+  {%- endfor -%}
+</div>

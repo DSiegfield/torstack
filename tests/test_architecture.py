@@ -11,12 +11,12 @@ MAX_LINES = 400
 # Cada camada só importa das anteriores (ou de si própria). Um módulo novo entra numa destas linhas.
 LAYERS = (
     ("net", "names", "platform"),
-    ("config", "videos", "health", "prefs"),
+    ("config", "videos", "health"),
     ("search", "subtitles", "library"),
     ("player", "downloads"),
-    ("status",),
+    ("status", "prefs"),
     ("app",),
-    ("web", "legacy"),
+    ("web",),
     ("main",),
 )
 LEVEL = {name: level for level, names in enumerate(LAYERS) for name in names}

@@ -7,7 +7,7 @@ No Linux a stack é nativa (units systemd). No Windows, os três serviços corre
 | qBittorrent (`lscr.io/linuxserver/qbittorrent`) | container `torstack-qbittorrent` | 127.0.0.1:8080, 6881 tcp/udp (peers) |
 | Jackett (`lscr.io/linuxserver/jackett`) | container `torstack-jackett` | 127.0.0.1:9117 |
 | Byparr (`ghcr.io/thephaseless/byparr`) | container `torstack-byparr` | 127.0.0.1:8191 |
-| app (`torstack_app.py`) | `pythonw` no Windows | 127.0.0.1:8099 |
+| app (`torstack_app.py`) | `pythonw` do `.venv` | 127.0.0.1:8099 |
 
 ## Pastas (`TORSTACK_ROOT`, por defeito `D:\Torstack`)
 
@@ -15,7 +15,7 @@ No Linux a stack é nativa (units systemd). No Windows, os três serviços corre
 D:\Torstack\
   Downloads\  Filmes\  Séries\      o qBittorrent vê isto como /data
   config\qbittorrent\  config\jackett\
-  app\  app.toml, app.log, watch.jsonl, cache\
+  app\  app.toml, app.log, watch.jsonl, prefs.json, cache\
 ```
 
 A app traduz os caminhos do qBittorrent (`/data/...` ↔ `D:/Torstack/...`, secção `[paths]` do `app.toml`) e reescreve os links do proxy do Jackett para `http://jackett:9117` (`[qbittorrent] jackett_url`), porque dentro do container `127.0.0.1` é o próprio qBittorrent.
@@ -23,7 +23,7 @@ A app traduz os caminhos do qBittorrent (`/data/...` ↔ `D:/Torstack/...`, sec�
 ## Precisa de
 
 - Docker Desktop (o disco do WSL já está em `D:\Docker\wsl`).
-- Python 3.13 (`uv python install 3.13`), mpv e ffmpeg no PATH.
+- `uv` e Python 3.13 (`uv python install 3.13`), mpv e ffmpeg no PATH. O `torstack.ps1` cria o `.venv` e instala as dependências (`uv.lock`).
 - Opcional: `uv tool install ffsubsync` (acertar legendas ao áudio).
 
 ## Uso
@@ -60,3 +60,39 @@ Chaves das legendas e do TMDB: preencher `D:\Torstack\app\app.toml` (ver `app.ex
 - 1337x e EZTV passam pelo Byparr: a 1.ª pesquisa pode levar 1 minuto. O Jackett espera até 120 s (`FlareSolverrMaxTimeout`).
 - A escrita no `D:` passa pela ponte do WSL2: é mais lenta do que um qBittorrent nativo. Se for um problema, instala o qBittorrent nativo e apaga a secção `[paths]` e o `jackett_url` do `app.toml`.
 - Peers: a porta 6881 está atrás do NAT do Docker e do router (sem UPnP). Funciona, só com menos ligações.
+
+## Linux
+
+A app precisa do `.venv`. Uma vez, na pasta do repo:
+
+```bash
+uv sync --no-dev --frozen
+systemctl --user edit --full torstack-app.service   # ExecStart=<repo>/.venv/bin/python <repo>/torstack_app.py
+systemctl --user restart torstack-app.service
+```
+
+Depois de um `git pull` que mexa no `uv.lock`, repetir o `uv sync`.
+
+## Código
+
+FastAPI no servidor, Datastar na página (`torstack/web/static/vendor/`, sem CDN). Cada página aberta tem um stream (`/events`): os botões fazem um POST, o servidor muda o estado e o stream manda o HTML do que mudou.
+
+```
+torstack/
+  net, names, platform       pedidos HTTP, ler nomes de releases, o que muda entre Windows e Linux
+  config, health, videos     app.toml, histórico das fontes
+  search/ subtitles/ library/ player/ downloads/    um serviço por pasta; não sabem que há uma página
+  app.py                     cria e liga os serviços
+  web/
+    routes/                  um botão = uma rota
+    panels/                  o estado de cada vista
+    templates/ static/       o HTML e o CSS de cada vista
+```
+
+Os testes obrigam a duas regras: ninguém importa de uma camada acima, e nenhum ficheiro passa das 400 linhas.
+
+```bash
+uv run python -m unittest
+uv run mypy . && uv run ruff check .
+uv run --with playwright python -m tests.browser    # carrega em todos os botões, com serviços simulados
+```

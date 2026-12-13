@@ -1,0 +1,30 @@
+{% set torrent = card.view.torrent %}
+{% set safety = card.view.safety %}
+{% set url = "/torrents/" ~ torrent.hash %}
+<div class="card{{ ' blocked' if card.blocked }}" id="t-{{ torrent.hash }}">
+  <div class="row">
+    <div class="name">{{ torrent.name }}</div>
+    {% if card.blocked %}
+      {% if not card.done and safety.can_skip %}
+      <button class="small primary" data-on:click="@post('{{ url }}/safety/skip')" title="Salta os ficheiros suspeitos e descarrega o resto">Descarregar sem eles</button>
+      {% endif %}
+      <button class="small" data-on:click="confirm('Estes ficheiros podem ser um vírus. Confias mesmo neste torrent?') && @post('{{ url }}/safety/allow')" title="Só se souberes o que é">{{ "Confiar e arrumar" if card.done else "Descarregar tudo" }}</button>
+      <button class="small" data-on:click="confirm('Tirar da lista e apagar os ficheiros deste torrent?') && @post('{{ url }}/safety/discard')" title="Tira da lista e apaga os ficheiros">Apagar</button>
+    {% else %}
+      {% if card.done and not card.view.checking %}
+      <button class="small primary" data-on:click="@post('{{ url }}/play')">Ver</button>
+      <button class="small" data-on:click="@post('{{ url }}/subtitles')">Legendas</button>
+      {% elif not card.view.checking %}
+      <button class="small" data-on:click="@post('{{ url }}/act/{{ 'start' if card.stopped else 'stop' }}')">{{ "Retomar" if card.stopped else "Parar" }}</button>
+      <button class="small" data-on:click="@post('{{ url }}/play')"{{ ' disabled' if not torrent.progress }} title="Abre o que já está descarregado">Ver</button>
+      {% endif %}
+      {% if not card.view.checking %}
+      <button class="small" data-on:click="@post('{{ url }}/open')">Abrir pasta</button>
+      {% endif %}
+      <button class="small" data-on:click="confirm('Remover da lista? Os ficheiros descarregados ficam no disco.') && @post('{{ url }}/act/delete')" title="Tira da lista; os ficheiros ficam">Remover</button>
+    {% endif %}
+  </div>
+  {% if not card.done %}<div class="bar"><div style="width:{{ torrent.progress | percent }}%"></div></div>{% endif %}
+  <div class="meta">{{ card.meta }}{% if card.view.note %} · <span class="auto">{{ card.view.note }}…</span>{% endif %}</div>
+  {% if safety.reasons %}<div class="safety">{{ "Bloqueado" if card.blocked else "Atenção" }}: {{ safety.reasons | join("; ") }}</div>{% endif %}
+</div>

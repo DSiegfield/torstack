@@ -1,0 +1,17 @@
+{% set found = results.best %}
+{% set result = found.result %}
+{% set url = "/search/%d/%d" % (session.id, found.id) %}
+<div class="card best">
+  <div class="row">
+    <div class="name"><span class="label">Melhor escolha</span>{{ result.title }}{{ ui.badges(result) }}
+      <small>{{ result.size | size }} · nota {{ result.rating.score | whole }} · {{ found.trackers | join(", ") }}</small>
+      <div class="factors" aria-label="Porquê esta">
+        {%- for factor in result.rating.factors -%}
+        <span class="factor{{ ' minus' if factor.points < 0 }}">{{ factor.label }} <b>{{ factor.points | points }}</b></span>
+        {%- endfor -%}
+      </div>
+    </div>
+    {% if panel.tmdb %}<button class="small" data-on:click="@post('{{ url }}/info')">Info</button>{% endif %}
+    {{ ui.add_button(found, url ~ "/add", "primary") }}
+  </div>
+</div>

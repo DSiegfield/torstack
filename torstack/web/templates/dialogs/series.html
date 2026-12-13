@@ -1,0 +1,30 @@
+{% set following = series.following %}
+{% for season in series.seasons %}
+{% set season_url = "%s/season/%d" % (url, season.number) %}
+{# o id muda a cada abertura: assim cada uma começa com a temporada certa aberta #}
+<details class="season" id="season-{{ panel.opening }}-{{ season.number }}"{{ ' open' if season.open }} data-preserve-attr="open">
+  <summary>{{ season.summary }}</summary>
+  <div class="pick-line">{{ watched_button(season_url, season.all_seen, "Marcar a temporada como vista") }}
+    <button class="small" data-on:click="@post('{{ season_url }}/subtitles')">Legendas</button></div>
+  <div class="episodes">
+    {% for episode in season.episodes %}
+    {% set video = episode.video %}
+    {% set video_url = "/library/video/" ~ (video.path | short_id) %}
+    <div class="episode{{ ' seen' if video | seen }}{{ ' next' if following and following.video.path == video.path }}">
+      <div class="name">{% if video.episode is not none %}<span class="lang">E{{ "%02d" % video.episode }}</span> {% endif %}{{ video.name }}{% if not video.subtitles %}<span class="badges"><span class="badge">sem legenda</span></span>{% endif %}
+        <small>{{ video | watch_note }}</small>{{ ui.watch_bar(video | progress) }}</div>
+      <button class="small" data-on:click="$dlgInfo = false; @post('{{ video_url }}/play')">{{ "Continuar" if video | started else "Ver" }}</button>
+      <button class="small" data-on:click="@post('{{ video_url }}/subtitles')">Legendas</button>
+      <button class="small" data-on:click="@post('{{ video_url }}/watched/{{ 'false' if video | seen else 'true' }}')" title="{{ 'Marcar como não visto' if video | seen else 'Marcar como visto' }}">{{ "✓ visto" if video | seen else "Visto" }}</button>
+    </div>
+    {% endfor %}
+  </div>
+</details>
+{% endfor %}
+<div class="pick-line">
+  {% if following %}
+  <button class="primary" data-on:click="$dlgInfo = false; @post('/library/video/{{ following.video.path | short_id }}/play')">{{ "Continuar" if following.resume else "Ver" }} {{ following.label }}</button>
+  {% endif %}
+  <button data-on:click="$dlgInfo = false; $view = 'series'; @post('{{ url }}/missing')" title="Temporadas e episódios em falta">Episódios em falta</button>
+  <button data-on:click="@post('{{ url }}/folder')">Abrir pasta</button>
+</div>

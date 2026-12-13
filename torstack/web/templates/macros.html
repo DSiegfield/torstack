@@ -1,0 +1,51 @@
+{# ---------- torrents ---------- #}
+{% macro badges(result) %}
+{% if result.resolution.value or result.tags %}
+<span class="badges">
+  {%- if result.resolution.value %}<span class="badge res">{{ result.resolution.value }}</span>{% endif %}
+  {%- for tag in result.tags %}<span class="badge {{ 'cam' if tag.value == 'CAM' else 'hdr' if tag.value in ('HDR', 'DV') }}">{{ tag.value }}</span>{% endfor -%}
+</span>
+{%- endif %}
+{% endmacro %}
+
+{% macro add_button(found, url, kind="small") -%}
+<button class="{{ kind }}" data-on:click="@post('{{ url }}')"{{ ' disabled' if found.state.value != 'new' }}>{{ 'Adicionado' if found.state.value == 'added' else 'Download' }}</button>
+{%- endmacro %}
+
+{% macro seeds(result) -%}
+<span class="seed {{ 'none' if result.seeders == 0 else 'low' if result.seeders < 5 }}">{{ result.seeders }}</span> / {{ result.peers }}
+{%- endmacro %}
+
+{% macro paused_source(health, url, history) -%}
+<button type="button" class="source paused" data-on:click="@post('{{ url }}')" title="{{ history }}">{{ health.name }} em pausa até {{ health.paused_until | hour }} · testar já</button>
+{%- endmacro %}
+
+{# ---------- TMDB ---------- #}
+{% macro image(info) -%}
+{% if info.poster %}<img alt="" loading="lazy" src="/poster/{{ info.kind.value }}/{{ info.tmdb_id }}{{ info.poster }}">{% else %}sem capa{% endif %}
+{%- endmacro %}
+
+{% macro poster(info) -%}
+{% if info.poster %}<div class="poster">{{ image(info) }}</div>{% endif %}
+{%- endmacro %}
+
+{% macro stars(info) -%}
+{% if info.votes %}★ {{ "%.1f" | format(info.rating) }}{% endif %}
+{%- endmacro %}
+
+{% macro facts(info, named=True) -%}
+<div class="facts">
+  {%- set name = info.title ~ (" (%d)" % info.year if info.year else "") if named else "" -%}
+  {%- set known = joined(name, stars(info) | string, "%d min" % info.runtime if info.runtime else "", info.genres | join(", ")) -%}
+  {{ known }}{{ " · " if known }}<a href="{{ info.url }}" target="_blank" rel="noopener noreferrer">TMDB</a></div>
+{%- if info.overview %}<p>{{ info.overview }}</p>{% endif %}
+{%- endmacro %}
+
+{% macro info_box(info, named=True) -%}
+<div class="info-box">{{ poster(info) }}<div class="about">{{ facts(info, named) }}</div></div>
+{%- endmacro %}
+
+{# ---------- o que já se viu ---------- #}
+{% macro watch_bar(percent) -%}
+{% if percent %}<div class="bar thin"><div style="width:{{ percent }}%"></div></div>{% endif %}
+{%- endmacro %}

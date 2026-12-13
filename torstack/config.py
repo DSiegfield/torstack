@@ -20,6 +20,7 @@ WATCH_LOG = (
 )
 # as pesquisas que correram bem e mal em cada fonte (pausas e histórico)
 HEALTH_LOG = WATCH_LOG.with_name("health.db")
+PREFS = WATCH_LOG.with_name("prefs.json")
 # só o Jackett o usa (configura-se lá); aqui é para saber se está de pé
 BYPARR_URL = "http://127.0.0.1:8191"
 TMDB_CACHE = (

@@ -1,0 +1,11 @@
+{# o <dialog> fica sempre na página; o servidor só troca o que está dentro #}
+{% macro shell(signal, name, after="") %}
+<dialog data-effect="${{ signal }} ? el.open || el.showModal() : el.close()" data-on:close="${{ signal }} = false{{ after }}" aria-labelledby="{{ name }}-title">
+  <div id="{{ name }}-panel"></div>
+  <p style="text-align:right;margin:14px 0 0"><button data-on:click="${{ signal }} = false">Fechar</button></p>
+</dialog>
+{% endmacro %}
+{# a lista muda ao guardar ou acertar legendas: ao fechar, a biblioteca volta a ler-se #}
+{{ shell("dlgInfo", "info") }}
+{{ shell("dlgSubs", "subtitles", "; @post('/subtitles/closed')") }}
+{{ shell("dlgPlay", "play") }}

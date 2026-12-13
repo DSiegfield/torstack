@@ -1,0 +1,77 @@
+{% set video = panel.current %}
+{% set online = panel.online %}
+<div id="subtitles-panel">
+  <h3 id="subtitles-title">Legendas</h3>
+  <p class="note">{{ panel.problem or panel.name }}</p>
+  <div class="row" style="display:flex;gap:8px;flex-wrap:wrap">
+    <select style="flex:1 1 300px" aria-label="Ficheiro de vídeo" data-bind="subsVideo" data-on:change="@post('/subtitles/select')">
+      {% for each in panel.videos %}
+      <option value="{{ loop.index0 }}">{{ panel.option(each) }}</option>
+      {% endfor %}
+    </select>
+    <button class="primary" data-on:click="@post('/subtitles/search')"{{ ' disabled' if not panel.can_search or not video }}>Procurar</button>
+  </div>
+  {% set beside = panel.beside() %}
+  {% if beside %}
+  <div id="subs-have">
+    <h4 style="margin:14px 0 4px">Legendas deste vídeo</h4>
+    <p class="note" style="margin-top:0">Se a legenda vem adiantada ou atrasada, “Acertar ao áudio” alinha-a com as falas do vídeo (ffsubsync, leva ~1 min). A original fica guardada ao lado.</p>
+    <div class="table-wrap"><table><tbody>
+      {% for item in beside %}
+      <tr><td class="title">{{ item.label }}</td><td>
+        {%- if item.job %}
+        {%- set state = item.job.state -%}
+        <span class="{{ 'note bad' if state == panel.states.FAILED else 'badge sync' if state == panel.states.DONE else 'note' }}" style="margin:0">{{ joined(panel.sync_label[state], "" if item.busy else item.job.message) }}</span>
+        {%- elif item.synced -%}
+        <span class="badge sync" title="Já foi acertada ao áudio; a original está em .orig">acertada</span>
+        {%- endif -%}
+      </td><td style="text-align:right">
+        {%- if not item.syncable -%}<span class="note" style="margin:0">formato sem acerto</span>
+        {%- elif not video.complete -%}<span class="note" style="margin:0">espera pelo fim do download</span>
+        {%- else -%}<button class="small" data-on:click="@post('/subtitles/sync/{{ loop.index0 }}')"{{ ' disabled' if item.busy }}>{{ "A acertar…" if item.busy else "Acertar outra vez" if item.again else "Acertar ao áudio" }}</button>
+        {%- endif -%}
+      </td></tr>
+      {% endfor %}
+    </tbody></table></div>
+  </div>
+  {% endif %}
+  {% if panel.tracks %}
+  <div id="subs-inside">
+    <h4 style="margin:14px 0 4px">Legendas dentro do vídeo</h4>
+    <p class="note" style="margin-top:0">Vêm no próprio ficheiro: extrair não gasta pedidos às APIs.</p>
+    <div class="table-wrap"><table><tbody>
+      {% for track in panel.tracks %}
+      <tr><td><span class="lang">{{ track.language or "?" }}</span></td>
+        <td class="title">{{ joined(track.title or ("" if track.language else "sem língua"), "forçada" if track.forced else "", "para surdos" if track.hearing_impaired else "") }} <span class="note" style="margin:0">{{ track.codec }}</span></td>
+        <td style="text-align:right">
+        {%- if not track.text -%}<span class="note" style="margin:0" title="Legendas em imagem ({{ track.codec }}) não passam a texto">imagem, não dá</span>
+        {%- elif track.stream in panel.extracted -%}<button class="small" disabled>Extraída</button>
+        {%- elif track.stream in panel.extracting -%}<button class="small" disabled>A extrair…</button>
+        {%- else -%}<button class="small" data-on:click="@post('/subtitles/extract/{{ track.stream }}')">Extrair</button>
+        {%- endif -%}
+        </td></tr>
+      {% endfor %}
+    </tbody></table></div>
+  </div>
+  {% endif %}
+  <p class="note {{ online.tone }}">{{ online.note }}</p>
+  {% if online.found %}
+  <div class="table-wrap" id="subs-online">
+    <table>
+      <thead><tr><th>Língua</th><th>Versão</th><th>Fonte</th><th>Downloads</th><th></th></tr></thead>
+      <tbody>
+        {% for subtitle in online.found %}
+        {% set number = loop.index0 %}
+        <tr>
+          <td><span class="lang">{{ subtitle.language }}</span>{% if subtitle.hearing_impaired %} <span title="Para surdos">♿</span>{% endif %}</td>
+          <td class="title">{{ subtitle.release or subtitle.title }}{% if subtitle.hash_match %}<span class="badges"><span class="badge sync" title="Feita para este ficheiro exato (mesmo hash)">sincronizada</span></span>{% endif %}</td>
+          <td>{{ panel.providers[subtitle.provider] }}</td>
+          <td class="num">{{ subtitle.downloads if subtitle.provider.value != "subdl" }}</td>
+          <td><button class="small" data-on:click="@post('/subtitles/use/{{ number }}')"{{ ' disabled' if number in online.used or number in online.busy }}>{{ "Guardada" if number in online.used else "Usar" }}</button></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
