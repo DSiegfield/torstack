@@ -133,6 +133,9 @@
   .card.best .label { display: block; color: var(--accent); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .8px; }
   .card .name small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
   .meta .auto { color: var(--warn); }
+  .card.blocked { border-color: rgb(247 118 142 / .55); }
+  .safety { margin-top: 6px; font-size: 13px; color: var(--warn); word-break: break-word; }
+  .blocked .safety { color: var(--bad); }
   details.done { margin-top: 18px; }
   details.done > summary { cursor: pointer; color: var(--muted); font-size: 15px; font-weight: 600; text-transform: uppercase; letter-spacing: .8px; margin-bottom: 10px; }
   details.done .card { padding: 8px 12px; }
@@ -624,12 +627,21 @@ $("best").addEventListener("click", resultClick);
 const torrentCards = new Map();  // hash → {el, shape}
 
 function isDone(t) { return t.progress >= 1 && !/^(checking|moving)/.test(t.state); }
+function isBlocked(t) { return t.safety.level === "red"; }
 function isStopped(t) { return t.state.startsWith("stopped") || t.state.startsWith("paused"); }
 
 function torrentButtons(t, done, stopped) {
   const name = esc(t.name);
   const remove = `<button class="small" data-act="delete" data-hash="${t.hash}" title="Tira da lista; os ficheiros ficam">Remover</button>`;
   const folder = `<button class="small" data-open="${t.hash}">Abrir pasta</button>`;
+  if (isBlocked(t)) {
+    const choice = (value, label, title, cls = "") =>
+      `<button class="small ${cls}" data-safety="${value}" data-hash="${t.hash}" title="${title}">${label}</button>`;
+    return (!done && t.safety.can_skip ? choice("skip", "Descarregar sem eles", "Salta os ficheiros suspeitos e descarrega o resto", "primary") : "")
+      + choice("allow", done ? "Confiar e arrumar" : "Descarregar tudo", "Só se souberes o que é")
+      + choice("discard", "Apagar", "Tira da lista e apaga os ficheiros");
+  }
+  if (t.checking) return remove;
   if (done) {
     return `<button class="small primary" data-play="${t.hash}" data-name="${name}">Ver</button>
       <button class="small" data-subs="${t.hash}" data-name="${name}">Legendas</button>${folder}${remove}`;
@@ -646,7 +658,9 @@ function torrentMeta(t, done, stopped) {
     if (t.upload_speed) parts.push(`a partilhar ↑ ${size(t.upload_speed)}/s`);
   } else {
     parts.push(`${Math.floor(t.progress * 1000) / 10}% de ${size(t.size)}`);
-    if (stopped) parts.push("parado");
+    if (isBlocked(t)) parts.push("bloqueado");
+    else if (t.checking) parts.push(t.size > 0 ? "a verificar os ficheiros" : "a obter a lista de ficheiros");
+    else if (stopped) parts.push("parado");
     else if (t.download_speed) {
       parts.push(`↓ ${size(t.download_speed)}/s`);
       if (eta(t.eta)) parts.push(`faltam ${eta(t.eta)}`);
@@ -660,7 +674,7 @@ function torrentMeta(t, done, stopped) {
 function placeTorrents(box, list, done) {
   list.forEach((t, i) => {
     const stopped = isStopped(t);
-    const shape = [done, stopped, t.progress > 0, t.name].join("|");
+    const shape = [done, stopped, t.progress > 0, t.name, t.checking, JSON.stringify(t.safety)].join("|");
     let card = torrentCards.get(t.hash);
     if (!card) {
       card = {el: document.createElement("div"), shape: ""};
@@ -669,7 +683,9 @@ function placeTorrents(box, list, done) {
     }
     if (card.shape !== shape) {
       card.el.innerHTML = `<div class="row"><div class="name">${esc(t.name)}</div>${torrentButtons(t, done, stopped)}</div>`
-        + (done ? "" : '<div class="bar"><div></div></div>') + '<div class="meta"></div>';
+        + (done ? "" : '<div class="bar"><div></div></div>') + '<div class="meta"></div>'
+        + (t.safety.reasons.length ? `<div class="safety">${isBlocked(t) ? "Bloqueado" : "Atenção"}: ${esc(t.safety.reasons.join("; "))}</div>` : "");
+      card.el.classList.toggle("blocked", isBlocked(t));
       card.shape = shape;
     }
     const bar = card.el.querySelector(".bar > div");
@@ -702,7 +718,20 @@ async function refreshTorrents() {
   $("done-count").textContent = String(done.length);
 }
 
+const SAFETY_CONFIRM = {
+  allow: "Estes ficheiros podem ser um vírus. Confias mesmo neste torrent?",
+  discard: "Tirar da lista e apagar os ficheiros deste torrent?",
+};
+
 async function torrentClick(event) {
+  const safety = event.target.closest("button[data-safety]");
+  if (safety) {
+    const choice = safety.dataset.safety;
+    if (SAFETY_CONFIRM[choice] && !confirm(SAFETY_CONFIRM[choice])) return;
+    try { await api("/api/safety", {hash: safety.dataset.hash, choice}); refreshTorrents(); }
+    catch (error) { toast(error.message, true); }
+    return;
+  }
   const act = event.target.closest("button[data-act]");
   if (act) {
     if (act.dataset.act === "delete" && !confirm("Remover da lista? Os ficheiros descarregados ficam no disco.")) return;

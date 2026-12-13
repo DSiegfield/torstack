@@ -41,6 +41,12 @@ Nada arranca com o Windows. O `off` não desliga o Docker Desktop (pode haver ou
 
 Chaves das legendas e do TMDB: preencher `D:\Torstack\app\app.toml` (ver `app.example.toml`).
 
+## Segurança
+
+- Um torrent entra parado (etiqueta `torstack-verificar`) e só arranca se a lista de ficheiros passar. Com `.lnk`, `.exe`, extensões escondidas ou arquivos num "filme", fica bloqueado (`torstack-bloqueado`) e a página pergunta o que fazer.
+- No fim, antes de arrumar: ficheiros disfarçados (um zip chamado `Cover.jpg`) e o Defender (`[safety] antivirus`).
+- A app liga os "Excluded file names" do qBittorrent com as extensões executáveis, por isso também vale para torrents adicionados na WebUI dele.
+
 ## Notas
 
 - qBittorrent: `admin` / `adminadmin`. Se o setup não conseguir entrar, a password temporária está em `docker logs torstack-qbittorrent`.

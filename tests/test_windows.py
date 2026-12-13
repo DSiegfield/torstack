@@ -85,7 +85,10 @@ class JackettLinks(unittest.TestCase):
         qbit = app.Qbit(app.QbitConfig(jackett_url="http://jackett:9117"))
         with mock.patch.object(qbit, "_call", return_value=b"Ok.") as call:
             qbit.add("http://127.0.0.1:9117/dl/a")
-        call.assert_called_once_with("torrents/add", {"urls": "http://jackett:9117/dl/a"})
+        path, form = call.call_args.args
+        self.assertEqual((path, form["urls"]), ("torrents/add", "http://jackett:9117/dl/a"))
+        # nada arranca antes da triagem
+        self.assertEqual((form["stopped"], form["tags"]), ("true", app.TAG_CHECKING))
 
 
 class ConfigFile(unittest.TestCase):

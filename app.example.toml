@@ -62,6 +62,12 @@ auto_subtitles = true
 max_ratio = 2.0
 max_seeding_minutes = 10080   # 7 dias
 
+[safety]
+# Todos os torrents entram parados: só arrancam depois de a lista de ficheiros passar na triagem
+# (programas, atalhos, extensões escondidas e arquivos em vez de vídeo ficam bloqueados até decidires).
+# No fim, antes de arrumar, passa o antivírus: Defender no Windows, clamscan no Linux (se houver).
+antivirus = true
+
 [search]
 # A "melhor escolha" destacada no topo dos resultados.
 resolution = "1080p"           # SD, 720p, 1080p ou 2160p

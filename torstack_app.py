@@ -44,6 +44,7 @@ from typing import Any
 
 import torstack_platform
 from torstack_platform import LaunchError, notify, open_folder, program, run, tool_bin
+from torstack_safety import EXECUTABLES, SafetyLevel, ScanState, Verdict, disguise, scan, triage
 
 HOST = "127.0.0.1"
 PORT = 8099
@@ -117,6 +118,15 @@ SYNC_TIMEOUT = 15 * 60
 WATCH_EVERY = 10
 # estados do qBittorrent com o torrent completo e parado no sítio (nem a verificar nem a mover)
 SETTLED_STATES = frozenset({"uploading", "stalledUP", "queuedUP", "stoppedUP", "pausedUP", "forcedUP"})
+# etiquetas no qBittorrent: a triagem sobrevive a desligar a app a meio
+TAG_CHECKING = "torstack-verificar"
+TAG_BLOCKED = "torstack-bloqueado"
+TAG_WARNED = "torstack-aviso"
+TAG_ALLOWED = "torstack-confiado"
+GUARD_EVERY = 5
+GUARD_BUSY_EVERY = 1
+# extensões a saltar sempre no qBittorrent, mesmo em torrents que não passam pela app
+EXCLUDED_NAMES = tuple(f"*{suffix}" for suffix in sorted(EXECUTABLES))
 
 
 class AppError(Exception):
@@ -148,6 +158,14 @@ class TorrentAction(enum.Enum):
     STOP = "stop"
     START = "start"
     DELETE = "delete"
+
+
+class SafetyChoice(enum.Enum):
+    """O que fazer a um torrent bloqueado."""
+
+    SKIP = "skip"  # descarregar sem os ficheiros suspeitos
+    ALLOW = "allow"  # confiar em tudo
+    DISCARD = "discard"  # tirar da lista e apagar os ficheiros
 
 
 class Resolution(enum.Enum):
@@ -298,6 +316,12 @@ class LibraryConfig:
 
 
 @dataclass(frozen=True)
+class SafetyConfig:
+    # no fim de cada download: Defender no Windows, ClamAV no Linux (se estiver instalado)
+    antivirus: bool = True
+
+
+@dataclass(frozen=True)
 class SearchConfig:
     """O que conta para a "melhor escolha" no topo dos resultados."""
 
@@ -370,6 +394,7 @@ class Config:
     jackett_dir: Path = JACKETT_DIR
     tmdb: TmdbConfig = TmdbConfig()
     search: SearchConfig = SearchConfig()
+    safety: SafetyConfig = SafetyConfig()
 
     @classmethod
     def load(cls) -> Config:
@@ -425,6 +450,9 @@ class Config:
                 avoid=_tags(search_prefs, "avoid", SearchConfig.avoid),
                 min_seeders=int(_number(search_prefs, "min_seeders", SearchConfig.min_seeders)),
                 max_gb=_number(search_prefs, "max_gb", SearchConfig.max_gb),
+            ),
+            safety=SafetyConfig(
+                antivirus=_flag(_table(data, "safety"), "antivirus", SafetyConfig.antivirus),
             ),
         )
 
@@ -778,6 +806,7 @@ class Torrent:
     # segundos desde 1970; completion_on fica a 0 (ou negativo) enquanto não acaba
     added_on: int = 0
     completion_on: int = 0
+    tags: tuple[str, ...] = ()
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> Torrent:
@@ -796,6 +825,7 @@ class Torrent:
             peers=_int(item.get("num_leechs")),
             added_on=_int(item.get("added_on")),
             completion_on=_int(item.get("completion_on")),
+            tags=tuple(tag.strip() for tag in _str(item.get("tags")).split(",") if tag.strip()),
         )
 
 
@@ -805,6 +835,8 @@ class TorrentFile:
     name: str
     size: int
     progress: float
+    # falso = o qBittorrent não o descarrega (prioridade 0)
+    wanted: bool = True
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> TorrentFile:
@@ -813,6 +845,7 @@ class TorrentFile:
             name=_str(item.get("name")),
             size=_int(item.get("size")),
             progress=_float(item.get("progress")),
+            wanted=item.get("priority") != 0,
         )
 
 
@@ -862,8 +895,10 @@ class Qbit:
         )
 
     def add(self, link: str) -> None:
+        """Entra parado e etiquetado: só arranca depois de o Guard ver a lista de ficheiros."""
         link = jackett_link_for_qbit(link, self._config.jackett_url)
-        reply = self._call("torrents/add", {"urls": link})
+        form = {"urls": link, "stopped": "true", "stopCondition": "MetadataReceived", "tags": TAG_CHECKING}
+        reply = self._call("torrents/add", form)
         if reply.strip() == b"Fails.":
             raise AppError(HTTPStatus.BAD_GATEWAY, "o qBittorrent não aceitou este torrent")
 
@@ -884,10 +919,10 @@ class Qbit:
         query = urllib.parse.urlencode({"hash": torrent_hash})
         return [TorrentFile.from_json(item) for item in _json_list(self._call(f"torrents/files?{query}"))]
 
-    def act(self, torrent_hash: str, action: TorrentAction) -> None:
+    def act(self, torrent_hash: str, action: TorrentAction, *, delete_files: bool = False) -> None:
         form = {"hashes": torrent_hash}
         if action is TorrentAction.DELETE:
-            form["deleteFiles"] = "false"
+            form["deleteFiles"] = "true" if delete_files else "false"
         self._call(f"torrents/{action.value}", form)
 
     def default_save_path(self) -> Path:
@@ -899,6 +934,28 @@ class Qbit:
     def set_location(self, torrent_hash: str, location: Path) -> None:
         where = self._config.paths.to_container(location)
         self._call("torrents/setLocation", {"hashes": torrent_hash, "location": where})
+
+    def add_tag(self, torrent_hash: str, tag: str) -> None:
+        self._call("torrents/addTags", {"hashes": torrent_hash, "tags": tag})
+
+    def remove_tag(self, torrent_hash: str, tag: str) -> None:
+        self._call("torrents/removeTags", {"hashes": torrent_hash, "tags": tag})
+
+    def want_files(self, torrent_hash: str, indexes: tuple[int, ...], wanted: bool) -> None:
+        ids = "|".join(str(index) for index in indexes)
+        self._call("torrents/filePrio", {"hash": torrent_hash, "id": ids, "priority": "1" if wanted else "0"})
+
+    def exclude_names(self, patterns: tuple[str, ...]) -> None:
+        """Liga os "Excluded file names" do qBittorrent, sem perder os que já lá estavam."""
+        preferences = _json_object(self._call("app/preferences"))
+        # desligada, a lista antiga não valia: não a ressuscitar
+        enabled = preferences.get("excluded_file_names_enabled") is True
+        current = _str(preferences.get("excluded_file_names")).splitlines() if enabled else []
+        names = list(dict.fromkeys([*(line.strip() for line in current if line.strip()), *patterns]))
+        if names != current:
+            self.set_preferences(
+                {"excluded_file_names_enabled": True, "excluded_file_names": "\n".join(names)}
+            )
 
     def set_preferences(self, preferences: dict[str, object]) -> None:
         self._call("app/setPreferences", {"json": json.dumps(preferences)})
@@ -1715,13 +1772,42 @@ def _episode_name(series: str, guess: VideoGuess) -> str:
     return f"{series} - {guess.episode:02d}"
 
 
+def without_group(file_name: str, torrent_name: str) -> str:
+    """Tira o grupo do início do nome ("classicalhd-sintel.2010.mkv"), se o torrent acabar nele."""
+    path = PurePosixPath(file_name)
+    _, dash, group = torrent_name.rpartition("-")
+    group = re.sub(r"\[[^\]]*\]$", "", group).strip()  # "-GRUPO[rarbg]"
+    prefix = f"{group}-".lower()
+    if not dash or not group or " " in group or not path.name.lower().startswith(prefix):
+        return file_name
+    rest = path.name[len(prefix) :]
+    return file_name if not rest or rest.startswith(".") else str(path.with_name(rest))
+
+
+# abaixo disto, o maior vídeo não é o que o nome diz (folgado: há episódios curtos em x265)
+MIN_VIDEO = {Resolution.UHD: 300 * 1024**2, Resolution.FULL_HD: 60 * 1024**2, Resolution.HD: 30 * 1024**2}
+
+
+def check_files(torrent_name: str, files: list[TorrentFile]) -> Verdict:
+    guess = guess_video(torrent_name)
+    resolution = resolution_of(torrent_name)
+    claims = (
+        resolution is not Resolution.UNKNOWN
+        or guess.is_series
+        or guess.year is not None
+        or _JUNK.search(torrent_name) is not None
+        or any(_is_video(item.name) for item in files)
+    )
+    return triage(files, claims_video=claims, videos=VIDEO_EXTENSIONS, min_video=MIN_VIDEO.get(resolution, 0))
+
+
 def plan_placement(torrent_name: str, files: list[TorrentFile], library: LibraryConfig) -> Placement:
     """Para onde vai um torrent acabado e como se chamam os ficheiros lá (caminhos relativos)."""
     videos = [f for f in files if _is_video(f.name) and not _SAMPLE.search(PurePosixPath(f.name).name)]
     if not videos:
         raise NotPlaced("não tem vídeos")
     by_torrent = guess_video(torrent_name)
-    episodes = {f.name: guess_video(f.name) for f in videos}
+    episodes = {f.name: guess_video(without_group(f.name, torrent_name)) for f in videos}
     episodes = {name: guess for name, guess in episodes.items() if guess.episode is not None}
     stems: dict[str, str] = {}  # caminho antigo sem extensão -> novo
     if episodes:
@@ -1741,7 +1827,7 @@ def plan_placement(torrent_name: str, files: list[TorrentFile], library: Library
         if len(features) > 1:
             raise NotPlaced("tem vários filmes")
         main = max(videos, key=lambda f: f.size)
-        guess = guess_video(main.name)
+        guess = guess_video(without_group(main.name, torrent_name))
         kind = MediaKind.MOVIE
         name = clean_name(guess.title or by_torrent.title)
         year = guess.year or by_torrent.year
@@ -2335,6 +2421,8 @@ class App:
         self.watch = WatchLog(WATCH_LOG)
         # o que as legendas automáticas estão a fazer, por torrent (aparece na lista de downloads)
         self.auto_notes: dict[str, str] = {}
+        # o que a triagem (ou o antivírus) disse de cada torrent
+        self.verdicts: dict[str, Verdict] = {}
 
     def status(self) -> dict[str, Any]:
         services = {}
@@ -2694,8 +2782,121 @@ class App:
                     WatchEvent(source=WatchSource.MOVED, path=new_key, at=time.time(), moved_from=old_key)
                 )
 
-    def finished(self, torrent: Torrent) -> None:
+    # ---------- segurança ----------
+
+    def review(self, torrent: Torrent) -> None:
+        """Um torrent acabado de adicionar: com a lista de ficheiros, arranca-o ou bloqueia-o."""
+        files = self.qbit.files(torrent.hash)
+        if not files:
+            # um magnet parado não vai buscar os metadados; a stopCondition pára-o assim que chegam
+            if torrent.state in ("stoppedDL", "pausedDL"):
+                self.qbit.act(torrent.hash, TorrentAction.START)
+            return
+        # os metadados podem ter chegado depois da lista de torrents: até lá, o nome de um magnet é o hash
+        torrent = self.qbit.torrent(torrent.hash)
+        verdict = check_files(torrent.name, files)
+        if verdict.level is SafetyLevel.RED:
+            self.block(torrent, verdict)
+            return
+        if verdict.level is SafetyLevel.YELLOW:
+            self.verdicts[torrent.hash] = verdict
+            self.qbit.add_tag(torrent.hash, TAG_WARNED)
+            print(f"aviso: {torrent.name}: {'; '.join(verdict.reasons)}", flush=True)
+        self.qbit.act(torrent.hash, TorrentAction.START)
+        # por último: se algo falhar antes, a próxima volta repete a triagem
+        self.qbit.remove_tag(torrent.hash, TAG_CHECKING)
+
+    def block(self, torrent: Torrent, verdict: Verdict) -> None:
+        self.verdicts[torrent.hash] = verdict
+        self.qbit.act(torrent.hash, TorrentAction.STOP)
+        self.qbit.add_tag(torrent.hash, TAG_BLOCKED)
+        self.qbit.remove_tag(torrent.hash, TAG_CHECKING)
+        reasons = "; ".join(verdict.reasons)
+        print(f"bloqueado: {torrent.name}: {reasons}", flush=True)
+        if self.config.library.notify:
+            notify("Download bloqueado", f"{torrent.name}\n{reasons}")
+
+    def verdict_of(self, torrent: Torrent) -> Verdict:
+        """O veredicto a mostrar; as etiquetas do qBittorrent mandam, a memória só guarda os motivos."""
+        blocked = TAG_BLOCKED in torrent.tags
+        if not blocked and TAG_WARNED not in torrent.tags:
+            return Verdict()
+        if (known := self.verdicts.get(torrent.hash)) is not None:
+            return known
+        # a app reiniciou: a lista de ficheiros volta a dizer porquê
+        verdict = check_files(torrent.name, self.qbit.files(torrent.hash))
+        if blocked and verdict.level is not SafetyLevel.RED:
+            verdict = Verdict(SafetyLevel.RED, ("o conteúdo não passou na verificação (ver o log)",))
+        self.verdicts[torrent.hash] = verdict
+        return verdict
+
+    def check_content(self, torrent: Torrent) -> Verdict:
+        """Depois de acabar: a lista outra vez, ficheiros disfarçados e o antivírus."""
+        files = [item for item in self.qbit.files(torrent.hash) if item.wanted]
+        verdict = check_files(torrent.name, files)
+        if verdict.level is SafetyLevel.RED and TAG_ALLOWED not in torrent.tags:
+            return verdict
+        root = Path(torrent.save_path)
+        paths = [root / item.name for item in files]
+        missing = [path.name for path in paths if not path.is_file()]
+        if missing and root.is_dir():
+            return Verdict(
+                SafetyLevel.RED,
+                (f"faltam ficheiros no disco (o antivírus pode tê-los apagado): {', '.join(missing[:3])}",),
+            )
+        fakes = [f"{path.name} é {what}" for path in paths if (what := disguise(path))]
+        if fakes:
+            return Verdict(SafetyLevel.RED, (f"ficheiros disfarçados: {', '.join(fakes[:3])}",))
+        if not self.config.safety.antivirus:
+            return Verdict()
+        # a pasta do torrent de uma vez; sem pasta própria, ficheiro a ficheiro (nunca os Downloads todos)
+        content = Path(torrent.content_path)
+        own_folder = torrent.content_path and content.is_dir() and content.resolve() != root.resolve()
+        for target in [content] if own_folder else paths:
+            result = scan(target)
+            if result.state is ScanState.THREAT:
+                return Verdict(SafetyLevel.RED, (f"o antivírus encontrou: {result.message}",))
+            if result.state is ScanState.FAILED:
+                print(f"antivírus: {torrent.name}: {result.message}", flush=True)
+                break
+        return Verdict()
+
+    def resolve_block(self, torrent_hash: str, choice: SafetyChoice) -> None:
+        torrent = self.qbit.torrent(torrent_hash)
+        if TAG_BLOCKED not in torrent.tags:
+            raise AppError(HTTPStatus.CONFLICT, "este torrent não está bloqueado")
+        done = torrent.progress >= 1.0
+        match choice:
+            case SafetyChoice.DISCARD:
+                self.qbit.act(torrent_hash, TorrentAction.DELETE, delete_files=True)
+                self.verdicts.pop(torrent_hash, None)
+                return
+            case SafetyChoice.SKIP:
+                verdict = self.verdict_of(torrent)
+                if done or not verdict.can_skip:
+                    raise AppError(HTTPStatus.CONFLICT, "sem esses ficheiros não sobra nenhum vídeo")
+                self.qbit.want_files(torrent_hash, verdict.bad, wanted=False)
+            case SafetyChoice.ALLOW:
+                # também os que a lista de extensões do qBittorrent saltou
+                every = tuple(item.index for item in self.qbit.files(torrent_hash))
+                if not done:
+                    self.qbit.want_files(torrent_hash, every, wanted=True)
+                    self.qbit.add_tag(torrent_hash, TAG_ALLOWED)
+        self.qbit.remove_tag(torrent_hash, TAG_BLOCKED)
+        self.verdicts.pop(torrent_hash, None)
+        self.qbit.act(torrent_hash, TorrentAction.START)
+        if done:
+            threading.Thread(
+                target=self.finished, args=(torrent,), kwargs={"trusted": True}, name="finish", daemon=True
+            ).start()
+
+    def finished(self, torrent: Torrent, *, trusted: bool = False) -> None:
         library = self.config.library
+        if not trusted:
+            verdict = self.check_content(torrent)
+            if verdict.level is SafetyLevel.RED:
+                self.block(torrent, verdict)
+                return
         where = ""
         if library.enabled:
             try:
@@ -2952,14 +3153,16 @@ class Watcher(threading.Thread):
 
     def tick(self) -> None:
         if not self.limits_applied:
+            self.app.qbit.exclude_names(EXCLUDED_NAMES)
             self.apply_limits()
             self.limits_applied = True
         for torrent in self.app.qbit.torrents():
             if torrent.progress < 1.0:
                 self.pending.add(torrent.hash)
             elif torrent.hash in self.pending and torrent.state in SETTLED_STATES:
-                self.pending.discard(torrent.hash)
                 self.app.finished(torrent)
+                # só depois: se o qBittorrent falhar a meio da verificação, repete-se na próxima volta
+                self.pending.discard(torrent.hash)
 
     def run(self) -> None:
         while True:
@@ -2969,6 +3172,34 @@ class Watcher(threading.Thread):
                 message = error.message if isinstance(error, AppError) else str(error)
                 print(f"vigia: {message}", flush=True)
             time.sleep(WATCH_EVERY)
+
+
+class Guard(threading.Thread):
+    """Faz a triagem dos torrents acabados de adicionar; à parte do Watcher, que pode demorar a arrumar."""
+
+    def __init__(self, app: App) -> None:
+        super().__init__(name="guard", daemon=True)
+        self.app = app
+        self.wake = threading.Event()
+
+    def tick(self) -> bool:
+        """Verdadeiro se ainda há torrents por ver (espera pelos metadados)."""
+        waiting = [t for t in self.app.qbit.torrents() if TAG_CHECKING in t.tags]
+        for torrent in waiting:
+            self.app.review(torrent)
+        return bool(waiting)
+
+    def run(self) -> None:
+        while True:
+            busy = False
+            try:
+                busy = self.tick()
+            except (AppError, OSError, ValueError) as error:
+                # o Watcher já escreve no log que o qBittorrent não responde
+                if not isinstance(error, AppError):
+                    print(f"triagem: {error}", flush=True)
+            self.wake.wait(GUARD_BUSY_EVERY if busy else GUARD_EVERY)
+            self.wake.clear()
 
 
 def travels_with_video(name: str) -> bool:
@@ -2994,6 +3225,7 @@ ALLOWED_HOSTS = frozenset({f"127.0.0.1:{PORT}", f"localhost:{PORT}"})
 
 class Handler(BaseHTTPRequestHandler):
     app: App
+    guard: Guard
     server_version = "torstack"
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -3078,18 +3310,34 @@ class Handler(BaseHTTPRequestHandler):
                 if not link.startswith(("magnet:", "http://127.0.0.1:9117/", "http://localhost:9117/")):
                     raise AppError(HTTPStatus.BAD_REQUEST, "link inválido")
                 app.qbit.add(link)
+                self.guard.wake.set()
                 self._json({"ok": True})
             case ("GET", "/api/torrents"):
                 notes = dict(app.auto_notes)
                 self._json(
                     [
-                        {**asdict(torrent), "note": notes.get(torrent.hash, "")}
+                        {
+                            **asdict(torrent),
+                            "note": notes.get(torrent.hash, ""),
+                            "checking": TAG_CHECKING in torrent.tags,
+                            "safety": asdict(app.verdict_of(torrent)),
+                        }
                         for torrent in app.qbit.torrents()
                     ]
                 )
             case ("POST", "/api/torrent"):
                 body = self._body()
-                app.qbit.act(_str(body.get("hash")), TorrentAction(_str(body.get("action"))))
+                action = TorrentAction(_str(body.get("action")))
+                torrent_hash = _str(body.get("hash"))
+                if action is TorrentAction.START and (
+                    {TAG_BLOCKED, TAG_CHECKING} & set(app.qbit.torrent(torrent_hash).tags)
+                ):
+                    raise AppError(HTTPStatus.CONFLICT, "este torrent ainda não passou na verificação")
+                app.qbit.act(torrent_hash, action)
+                self._json({"ok": True})
+            case ("POST", "/api/safety"):
+                body = self._body()
+                app.resolve_block(_str(body.get("hash")), SafetyChoice(_str(body.get("choice"))))
                 self._json({"ok": True})
             case ("GET", "/api/videos"):
                 self._json([asdict(video) for video in app.videos(params["hash"])])
@@ -3203,6 +3451,8 @@ def main() -> None:
     app = App(Config.load())
     Handler.app = app
     Watcher(app).start()
+    Handler.guard = Guard(app)
+    Handler.guard.start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"torstack em http://localhost:{PORT}", flush=True)
     server.serve_forever()
