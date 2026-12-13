@@ -21,7 +21,7 @@ import math
 import os
 import re
 import shutil
-import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -43,6 +43,20 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import torstack_platform
+from torstack_health import (
+    Check,
+    Connection,
+    Download,
+    HealthLog,
+    IndexerHealth,
+    Light,
+    Pill,
+    Transfer,
+    answers,
+    measure_disk,
+    qbit_pill,
+    service_pill,
+)
 from torstack_platform import LaunchError, notify, open_folder, program, run, tool_bin
 from torstack_safety import EXECUTABLES, SafetyLevel, ScanState, Verdict, disguise, scan, triage
 
@@ -61,6 +75,8 @@ WATCH_LOG = (
     if _HOME
     else Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "torstack/watch.jsonl"
 )
+# as pesquisas que correram bem e mal em cada fonte (pausas e histórico)
+HEALTH_LOG = WATCH_LOG.with_name("health.db")
 # visto: chegou ao fim, ou passou desta parte (o genérico final não conta)
 WATCHED_SHARE = 0.92
 GB = 1024**3
@@ -69,6 +85,8 @@ TIMEOUT = 60
 # o Byparr leva ~1 min por desafio da Cloudflare e trata um de cada vez
 SEARCH_TIMEOUT = 200
 VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".webm"})
+# só o Jackett o usa (configura-se lá); aqui é para saber se está de pé
+BYPARR_URL = "http://127.0.0.1:8191"
 OPENSUBTITLES_API = "https://api.opensubtitles.com/api/v1"
 SUBDL_API = "https://api.subdl.com/api/v1/subtitles"
 SUBDL_DOWNLOADS = "https://dl.subdl.com"
@@ -116,6 +134,8 @@ SYNCABLE_EXTENSIONS = frozenset({".srt", ".ass", ".ssa", ".vtt"})
 ORIGINAL_SUFFIX = ".orig"
 SYNC_TIMEOUT = 15 * 60
 WATCH_EVERY = 10
+# parados à mão ou pela triagem: não vão ocupar mais disco enquanto ninguém os arrancar
+STOPPED_STATES = frozenset({"stoppedDL", "pausedDL"})
 # estados do qBittorrent com o torrent completo e parado no sítio (nem a verificar nem a mover)
 SETTLED_STATES = frozenset({"uploading", "stalledUP", "queuedUP", "stoppedUP", "pausedUP", "forcedUP"})
 # etiquetas no qBittorrent: a triagem sobrevive a desligar a app a meio
@@ -146,12 +166,6 @@ class Category(enum.Enum):
     MUSIC = "3000"
     BOOKS = "7000"
     SOFTWARE = "4000"
-
-
-class Service(enum.Enum):
-    QBITTORRENT = 8080
-    JACKETT = 9117
-    BYPARR = 8191
 
 
 class TorrentAction(enum.Enum):
@@ -665,6 +679,8 @@ def rate_release(result: SearchResult, prefs: SearchConfig) -> Rating:
 class IndexerFailure:
     name: str
     error: str
+    # falso = a culpa é do Jackett (API key recusada), não da fonte: não a põe em pausa
+    indexer_fault: bool = True
 
 
 @dataclass(frozen=True)
@@ -701,7 +717,9 @@ def search(config: Config, query: str, category: Category, indexer: str) -> Sear
         data = _json_object(_fetch(urllib.request.Request(url), timeout=SEARCH_TIMEOUT))
     except (AppError, urllib.error.HTTPError) as error:
         message = error.message if isinstance(error, AppError) else f"o Jackett deu {error.code}"
-        return SearchReply(results=[], failures=[IndexerFailure(name=indexer, error=message)])
+        refused = isinstance(error, urllib.error.HTTPError) and error.code in (401, 403)
+        failure = IndexerFailure(name=indexer, error=message, indexer_fault=not refused)
+        return SearchReply(results=[], failures=[failure])
     raw_results = data.get("Results", [])
     results = [SearchResult.from_json(item) for item in raw_results if isinstance(item, dict)]
     results = [
@@ -759,6 +777,8 @@ class SeriesHit:
 class SeriesReply:
     hits: list[SeriesHit]
     failures: list[IndexerFailure]
+    # pelo menos uma das pesquisas correu bem: a fonte está de pé
+    answered: bool = True
 
 
 def same_show(series: str, title: str) -> bool:
@@ -826,7 +846,8 @@ def search_series(config: Config, series: str, season: int, episode: int | None,
             hits[key] = SeriesHit(result, release.scope, release.first_episode, release.last_episode)
     failures = {failure.name: failure for reply in replies for failure in reply.failures}
     ranked = sorted(hits.values(), key=lambda hit: hit.result.seeders, reverse=True)
-    return SeriesReply(hits=ranked, failures=list(failures.values()))
+    answered = any(not reply.failures for reply in replies)
+    return SeriesReply(hits=ranked, failures=list(failures.values()), answered=answered)
 
 
 # ---------- qBittorrent ----------
@@ -850,6 +871,7 @@ class Torrent:
     added_on: int = 0
     completion_on: int = 0
     tags: tuple[str, ...] = ()
+    amount_left: int = 0  # bytes por descarregar (só os ficheiros escolhidos)
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> Torrent:
@@ -869,6 +891,7 @@ class Torrent:
             added_on=_int(item.get("added_on")),
             completion_on=_int(item.get("completion_on")),
             tags=tuple(tag.strip() for tag in _str(item.get("tags")).split(",") if tag.strip()),
+            amount_left=_int(item.get("amount_left")),
         )
 
 
@@ -967,6 +990,12 @@ class Qbit:
         if action is TorrentAction.DELETE:
             form["deleteFiles"] = "true" if delete_files else "false"
         self._call(f"torrents/{action.value}", form)
+
+    def transfer(self) -> Transfer:
+        info = _json_object(self._call("transfer/info"))
+        return Transfer(
+            connection=Connection(_str(info.get("connection_status"))), dht_nodes=_int(info.get("dht_nodes"))
+        )
 
     def default_save_path(self) -> Path:
         return Path(self._config.paths.to_host(self._call("app/defaultSavePath").decode().strip()))
@@ -2458,24 +2487,77 @@ class App:
         # o portátil é fraco: um acerto de cada vez
         self.sync_slot = threading.Semaphore(1)
         self.watch = WatchLog(WATCH_LOG)
+        self.health = HealthLog(HEALTH_LOG)
         # o que as legendas automáticas estão a fazer, por torrent (aparece na lista de downloads)
         self.auto_notes: dict[str, str] = {}
         # o que a triagem (ou o antivírus) disse de cada torrent
         self.verdicts: dict[str, Verdict] = {}
 
     def status(self) -> dict[str, Any]:
-        services = {}
-        for service in Service:
-            try:
-                with socket.create_connection(("127.0.0.1", service.value), timeout=0.5):
-                    services[service.name.lower()] = True
-            except OSError:
-                services[service.name.lower()] = False
+        helpers = (("Jackett", self.config.jackett_url), ("Byparr", BYPARR_URL))
+        with ThreadPoolExecutor(max_workers=len(helpers) + 1) as pool:
+            qbit = pool.submit(self._qbit_pills)
+            others = list(pool.map(lambda item: service_pill(item[0], answers(item[1])), helpers))
+            pills = [*qbit.result(), *others]
         return {
-            "services": services,
+            "pills": [asdict(pill) for pill in pills],
             "subtitles": self.config.subtitles.any_provider,
             "tmdb": self.tmdb.configured,
         }
+
+    def _qbit_pills(self) -> list[Pill]:
+        """O qBittorrent e o disco (só ele sabe o que falta descarregar)."""
+        name = "qBittorrent"
+        if not answers(self.config.qbit.url):
+            return [service_pill(name, False)]
+        try:
+            pills = [qbit_pill(name, self.qbit.transfer())]
+        except (AppError, ValueError) as error:
+            detail = error.message if isinstance(error, AppError) else str(error)
+            return [Pill(name, Light.DOWN, "com erro", detail)]
+        # uma pasta que não se consegue ler (disco desligado) não estraga o resto do estado
+        with contextlib.suppress(AppError, OSError):
+            downloads = [
+                Download(Path(torrent.save_path), torrent.amount_left)
+                for torrent in self.qbit.torrents()
+                if torrent.amount_left > 0 and torrent.state not in STOPPED_STATES
+            ]
+            pills.append(measure_disk(self.qbit.default_save_path(), downloads))
+        return pills
+
+    def indexers(self) -> list[IndexerHealth]:
+        names = indexers(self.config.jackett_dir)
+        try:
+            return self.health.health(names, time.time())
+        except (OSError, sqlite3.Error) as problem:
+            print(f"saúde: {problem}", flush=True)  # sem histórico ninguém está em pausa
+            return [IndexerHealth(name) for name in names]
+
+    def search(self, query: str, category: Category, indexer: str) -> SearchReply:
+        start = time.monotonic()
+        reply = search(self.config, query, category, indexer)
+        self._note_search(indexer, time.monotonic() - start, reply.failures)
+        return reply
+
+    def search_series(self, series: str, season: int, episode: int | None, indexer: str) -> SeriesReply:
+        start = time.monotonic()
+        reply = search_series(self.config, series, season, episode, indexer)
+        self._note_search(indexer, time.monotonic() - start, [] if reply.answered else reply.failures)
+        return reply
+
+    def _note_search(self, indexer: str, seconds: float, failures: list[IndexerFailure]) -> None:
+        """Guarda como correu; uma falha só conta se a culpa for mesmo da fonte."""
+        if failures and not (
+            all(failure.indexer_fault for failure in failures)
+            and answers(self.config.jackett_url)
+            and answers(BYPARR_URL)
+        ):
+            return
+        error = "; ".join(failure.error or "sem explicação" for failure in failures)
+        try:
+            self.health.add(indexer, Check(at=time.time(), seconds=seconds, error=error))
+        except (OSError, sqlite3.Error) as problem:
+            print(f"saúde: {problem}", flush=True)  # sem histórico, a pesquisa serve na mesma
 
     def info(self, name: str, kind: MediaKind | None) -> MediaInfo | None:
         """A info do TMDB para um nome de torrent, ficheiro ou pasta da biblioteca."""
@@ -3336,9 +3418,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not query:
                     raise AppError(HTTPStatus.BAD_REQUEST, "pesquisa vazia")
                 category = Category[params.get("cat", "ALL")]
-                self._json(asdict(search(app.config, query, category, params.get("indexer", ""))))
+                self._json(asdict(app.search(query, category, params.get("indexer", ""))))
             case ("GET", "/api/indexers"):
-                self._json(indexers(app.config.jackett_dir))
+                self._json([asdict(indexer) for indexer in app.indexers()])
             case ("POST", "/api/add"):
                 link = _str(self._body().get("link"))
                 if not link.startswith(("magnet:", "http://127.0.0.1:9117/", "http://localhost:9117/")):
@@ -3432,14 +3514,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not name:
                     raise AppError(HTTPStatus.BAD_REQUEST, "falta o nome da série")
                 episode = params.get("episode")
-                reply = search_series(
-                    app.config,
-                    name,
-                    int(params.get("season", "1")),
-                    int(episode) if episode else None,
-                    params.get("indexer", ""),
-                )
-                self._json(asdict(reply))
+                season = int(params.get("season", "1"))
+                wanted = int(episode) if episode else None
+                self._json(asdict(app.search_series(name, season, wanted, params.get("indexer", ""))))
             case ("GET", "/api/tmdb/find"):
                 media = MediaKind(params.get("kind", "series"))
                 found = app.tmdb.find(media, params.get("q", ""))

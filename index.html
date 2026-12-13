@@ -22,7 +22,9 @@
   .pill { font-size: 12px; padding: 2px 10px; border-radius: 99px; background: var(--panel-2); color: var(--muted); }
   .pill::before { content: "●"; margin-right: 6px; }
   .pill.up::before { color: var(--good); }
+  .pill.warn::before { color: var(--warn); }
   .pill.down::before { color: var(--bad); }
+  .pill.down { color: var(--bad); }
   form.search { display: flex; gap: 8px; flex-wrap: wrap; }
   input, select, button { font: inherit; color: var(--text); background: var(--panel);
     border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; }
@@ -137,6 +139,7 @@
   .source { font-size: 12px; padding: 2px 9px; border-radius: 99px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
   .source.ok { color: var(--good); }
   .source.bad { color: var(--bad); }
+  .source.paused { color: var(--warn); }
   .factors { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
   .factor { font-size: 12px; padding: 1px 7px; border-radius: 4px; background: var(--panel-2); color: var(--muted); }
   .factor b { color: var(--good); font-weight: 600; }
@@ -269,6 +272,7 @@
       <div class="card media" id="series-head"></div>
       <div class="seasons" id="series-seasons"></div>
       <p class="note" id="season-note"></p>
+      <div class="sources" id="season-sources" aria-label="Fontes em pausa"></div>
       <div class="filters" id="season-filters" hidden>
         <select id="s-res" aria-label="Resolução">
           <option value="">Todas as resoluções</option>
@@ -348,7 +352,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const SERVICE_NAMES = {qbittorrent: "qBittorrent", jackett: "Jackett", byparr: "Byparr"};
 const STATES = {
   downloading: "a descarregar", forcedDL: "a descarregar", metaDL: "a obter metadados", forcedMetaDL: "a obter metadados",
   stalledDL: "à espera de peers", queuedDL: "em fila", checkingDL: "a verificar", checkingUP: "a verificar",
@@ -440,10 +443,34 @@ async function refreshStatus() {
     if (changed && tmdbAvailable && library) renderLibrary();
     if (changed && !$("view-series").hidden) prepareSeries();
     if (changed && !$("view-discover").hidden) prepareDiscover();
-    $("pills").innerHTML = Object.entries(s.services)
-      .map(([k, up]) => `<span class="pill ${up ? "up" : "down"}">${SERVICE_NAMES[k] || k}</span>`).join("")
-      + `<span class="pill ${s.subtitles ? "up" : "down"}" title="${s.subtitles ? "" : "Falta configurar ~/.config/torstack/app.toml"}">Legendas</span>`;
+    const pills = [...s.pills, s.subtitles ? {name: "Legendas", light: "up", note: "", detail: ""}
+      : {name: "Legendas", light: "warn", note: "sem chave", detail: "Falta a chave do OpenSubtitles ou do SubDL no app.toml"}];
+    const html = pills.map((p) => `<span class="pill ${p.light}" title="${esc(p.detail)}">${esc(p.name)}${p.note ? ` · ${esc(p.note)}` : ""}</span>`).join("");
+    if ($("pills").innerHTML !== html) $("pills").innerHTML = html;
   } catch { /* a própria app caiu: o resto da página mostra o erro */ }
+}
+
+// ---------- fontes (indexers) ----------
+// As que falharam várias vezes seguidas ficam em pausa; "testar já" pesquisa nelas na mesma.
+function hourOf(seconds) {
+  const when = new Date(seconds * 1000);
+  const time = when.toLocaleTimeString("pt-PT", {hour: "2-digit", minute: "2-digit"});
+  return when.toDateString() === new Date().toDateString() ? time : `amanhã às ${time}`;
+}
+function since(seconds) {
+  const minutes = Math.max(1, Math.round((Date.now() / 1000 - seconds) / 60));
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 48 * 60) return `${Math.round(minutes / 60)} h`;
+  return `${Math.round(minutes / 1440)} dias`;
+}
+const isPaused = (ix) => ix.paused_until > Date.now() / 1000;
+function sourceHistory(ix) {
+  const out = [];
+  if (ix.failing_since) out.push(`a falhar há ${since(ix.failing_since)}: ${ix.error}`);
+  if (ix.failing_since) out.push(ix.last_ok ? `última vez que respondeu: há ${since(ix.last_ok)}` : "ainda não respondeu nenhuma vez");
+  if (ix.tries) out.push(`últimas 24 h: ${ix.successes} de ${ix.tries} pesquisas correram bem`);
+  if (ix.typical_seconds) out.push(`costuma demorar ${Math.max(1, Math.round(ix.typical_seconds))} s`);
+  return out.join(" · ");
 }
 
 function badges(r) {
@@ -612,11 +639,14 @@ $("search-form").addEventListener("submit", async (event) => {
     note.className = "note bad"; note.textContent = error.message; return;
   }
   // cada fonte: à espera, quantos deu (e em quanto tempo) ou porque falhou; as que falharam repetem-se com um clique
-  const sources = new Map(indexers.map((id) => [id, {state: "waiting"}]));
+  const history = new Map(indexers.map((ix) => [ix.name, sourceHistory(ix)]));
+  const sources = new Map(indexers.map((ix) => [ix.name, isPaused(ix) ? {state: "paused", until: ix.paused_until} : {state: "waiting"}]));
   const renderSources = () => {
     $("sources").innerHTML = [...sources].map(([id, s]) => {
-      if (s.state === "waiting") return `<span class="source" title="As que passam pela Cloudflare demoram 1-3 min">${esc(id)} …</span>`;
-      if (s.state === "ok") return `<span class="source ok" title="${s.seconds} s">${esc(id)} ✓ ${s.count}</span>`;
+      const past = esc(history.get(id));
+      if (s.state === "waiting") return `<span class="source" title="${past || "As que passam pela Cloudflare demoram 1-3 min"}">${esc(id)} …</span>`;
+      if (s.state === "paused") return `<button type="button" class="source paused" data-retry="${esc(id)}" title="${past}">${esc(id)} em pausa até ${hourOf(s.until)} · testar já</button>`;
+      if (s.state === "ok") return `<span class="source ok" title="${s.seconds} s${past ? ` · ${past}` : ""}">${esc(id)} ✓ ${s.count}</span>`;
       return `<button type="button" class="source bad" data-retry="${esc(id)}" title="${esc(s.error)} · clica para repetir">${esc(id)} ✕ repetir</button>`;
     }).join("");
   };
@@ -628,6 +658,8 @@ $("search-form").addEventListener("submit", async (event) => {
     let text = `${shown} resultados`;
     const waiting = [...sources.values()].filter((s) => s.state === "waiting").length;
     if (waiting) text += ` · faltam ${waiting} de ${sources.size} fontes`;
+    const paused = [...sources.values()].filter((s) => s.state === "paused").length;
+    if (paused) text += ` · ${paused} ${paused === 1 ? "fonte" : "fontes"} em pausa por falhar${paused === 1 ? "" : "em"} muito`;
     note.textContent = text;
     renderSources();
   };
@@ -656,7 +688,7 @@ $("search-form").addEventListener("submit", async (event) => {
   };
   searchStatus = update;
   update();
-  await Promise.all(indexers.map(ask));
+  await Promise.all([...sources].filter(([, s]) => s.state === "waiting").map(([id]) => ask(id)));
 });
 
 document.querySelector("#results-wrap thead").addEventListener("click", (event) => {
@@ -1482,7 +1514,7 @@ document.addEventListener("keydown", (event) => {
 // Com o TMDB: escolhe-se a série, vêem-se as temporadas e os episódios (com o que já está na biblioteca).
 // Sem ele: nome + número da temporada, e os episódios saem dos próprios torrents.
 const SCOPE = {season: "temporada inteira", seasons: "várias temporadas"};
-const show = {id: 0, name: "", info: null, seasons: [], have: {}, season: 0, episodes: [], hits: [], run: 0, waiting: new Set(), failed: []};
+const show = {id: 0, name: "", info: null, seasons: [], have: {}, season: 0, episodes: [], hits: [], run: 0, waiting: new Set(), failed: [], paused: []};
 let seriesReady = false;
 
 function prepareSeries() {
@@ -1593,7 +1625,7 @@ async function openSeason(number) {
   show.run++;  // o que ainda vier da temporada anterior fica de fora
   show.waiting = new Set();
   show.season = number;
-  show.episodes = []; show.hits = [];
+  show.episodes = []; show.hits = []; show.paused = [];
   renderSeasonChips();
   $("season-filters").hidden = true;
   if (show.id) {
@@ -1610,17 +1642,21 @@ async function openSeason(number) {
 }
 
 // Um pedido por indexer, em paralelo, como na pesquisa normal; o "Procurar" de um episódio junta-se aos mesmos resultados.
-async function searchSeason(episode) {
-  const run = episode === undefined ? ++show.run : show.run;
+async function searchSeason(episode, only) {
+  const run = episode === undefined && !only ? ++show.run : show.run;
   const season = show.season, name = show.name;
   let indexers;
   try { indexers = await api("/api/indexers"); }
   catch (error) { $("season-note").className = "note bad"; $("season-note").textContent = error.message; return; }
-  if (episode === undefined) { show.waiting = new Set(); show.failed = []; }
+  const paused = only ? [] : indexers.filter(isPaused);
+  const asked = only ? [only] : indexers.filter((ix) => !isPaused(ix)).map((ix) => ix.name);
+  if (only) show.paused = show.paused.filter((ix) => ix.name !== only);
+  else show.paused = paused;
+  if (episode === undefined && !only) { show.waiting = new Set(); show.failed = []; }
   const tag = (ix) => episode === undefined ? ix : `${ix} (${epTag(episode)})`;
-  for (const ix of indexers) show.waiting.add(tag(ix));
+  for (const ix of asked) show.waiting.add(tag(ix));
   renderSeason();
-  await Promise.all(indexers.map(async (ix) => {
+  await Promise.all(asked.map(async (ix) => {
     const params = new URLSearchParams({name, season, indexer: ix, ...(episode === undefined ? {} : {episode})});
     try {
       const data = await api(`/api/series/search?${params}`);
@@ -1706,7 +1742,12 @@ function renderSeason() {
   if (show.failed.length) text += ` · sem resposta de: ${[...new Set(show.failed)].join(", ")}`;
   $("season-note").className = "note";
   $("season-note").textContent = text;
+  $("season-sources").innerHTML = show.paused.map((ix) => `<button type="button" class="source paused" data-retry="${esc(ix.name)}" title="${esc(sourceHistory(ix))}">${esc(ix.name)} em pausa até ${hourOf(ix.paused_until)} · testar já</button>`).join("");
 }
+$("season-sources").addEventListener("click", (event) => {
+  const retry = event.target.closest("button[data-retry]");
+  if (retry) searchSeason(undefined, retry.dataset.retry);
+});
 
 async function addHit(h, button) {
   if (button) button.disabled = true;

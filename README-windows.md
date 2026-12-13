@@ -47,6 +47,13 @@ Chaves das legendas e do TMDB: preencher `D:\Torstack\app\app.toml` (ver `app.ex
 - No fim, antes de arrumar: ficheiros disfarçados (um zip chamado `Cover.jpg`) e o Defender (`[safety] antivirus`).
 - A app liga os "Excluded file names" do qBittorrent com as extensões executáveis, por isso também vale para torrents adicionados na WebUI dele.
 
+## Saúde
+
+- No topo da página: estado real do qBittorrent, espaço no disco (a contar com o que falta descarregar), Jackett e Byparr.
+- Uma fonte que falhe várias vezes seguidas fica em pausa: 5 min, 15 min, 1 h, 3 h… até 24 h. "testar já" pesquisa nela na mesma, e um sucesso acaba com a pausa. Se o Jackett ou o Byparr estiverem em baixo, não conta.
+- O histórico (30 dias) fica em `D:\Torstack\app\health.db`; pode apagar-se.
+- "porta fechada" no qBittorrent é normal atrás do NAT do Docker (ver Notas).
+
 ## Notas
 
 - qBittorrent: `admin` / `adminadmin`. Se o setup não conseguir entrar, a password temporária está em `docker logs torstack-qbittorrent`.
