@@ -133,6 +133,17 @@
   .card.best .label { display: block; color: var(--accent); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .8px; }
   .card .name small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
   .meta .auto { color: var(--warn); }
+  .sources { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 0; }
+  .source { font-size: 12px; padding: 2px 9px; border-radius: 99px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
+  .source.ok { color: var(--good); }
+  .source.bad { color: var(--bad); }
+  .factors { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+  .factor { font-size: 12px; padding: 1px 7px; border-radius: 4px; background: var(--panel-2); color: var(--muted); }
+  .factor b { color: var(--good); font-weight: 600; }
+  .factor.minus b { color: var(--bad); }
+  details.hidden-results { margin: 8px 0 0; }
+  details.hidden-results summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  .reject { color: var(--warn); }
   .card.blocked { border-color: rgb(247 118 142 / .55); }
   .safety { margin-top: 6px; font-size: 13px; color: var(--warn); word-break: break-word; }
   .blocked .safety { color: var(--bad); }
@@ -186,6 +197,7 @@
   </form>
   <div class="recent" id="recent" hidden></div>
   <p class="note" id="search-note"></p>
+  <div class="sources" id="sources" aria-label="Fontes"></div>
   <div class="filters" id="filters" hidden>
     <select id="f-res" aria-label="Resolução">
       <option value="">Todas as resoluções</option>
@@ -206,11 +218,16 @@
         <th data-sort="size">Tamanho</th>
         <th data-sort="seeders" title="Seeders / leechers">S / L</th>
         <th data-sort="published">Data</th>
+        <th data-sort="score" title="A nota que escolhe a &quot;melhor escolha&quot; (passa o rato por cima de cada uma)">Nota</th>
         <th></th>
       </tr></thead>
       <tbody id="results"></tbody>
     </table>
   </div>
+  <details class="hidden-results" id="hidden-results" hidden>
+    <summary><span id="hidden-count"></span> escondidos pelos filtros</summary>
+    <div class="table-wrap"><table><tbody id="hidden-rows"></tbody></table></div>
+  </details>
 
   <h2>Downloads</h2>
   <div class="empty" id="torrents-empty">A carregar…</div>
@@ -340,7 +357,6 @@ const STATES = {
   error: "erro", missingFiles: "ficheiros em falta", moving: "a mover", checkingResumeData: "a verificar",
 };
 let subsAvailable = false;
-let searchPrefs = {resolution: "1080p", prefer: ["x265"], avoid: []};  // [search] do app.toml
 let tmdbAvailable = false;
 let results = [];
 let sortKey = "seeders", sortDir = -1;
@@ -421,7 +437,6 @@ async function refreshStatus() {
     subsAvailable = s.subtitles;
     const changed = s.tmdb !== tmdbAvailable;
     tmdbAvailable = s.tmdb;
-    if (s.search) searchPrefs = s.search;
     if (changed && tmdbAvailable && library) renderLibrary();
     if (changed && !$("view-series").hidden) prepareSeries();
     if (changed && !$("view-discover").hidden) prepareDiscover();
@@ -441,12 +456,28 @@ function badges(r) {
   return out.length ? `<span class="badges">${out.join("")}</span>` : "";
 }
 
-function visible(r) {
-  if (!filters.showDead && r.seeders === 0) return false;
-  if (filters.resolution && r.resolution !== filters.resolution) return false;
-  if (filters.hideCam && r.tags.includes("CAM")) return false;
-  for (const tag of filters.tags) if (!r.tags.includes(tag)) return false;
-  return true;
+// Porque é que os filtros escondem um resultado (vazio = está à vista).
+function hiddenBy(r) {
+  const why = [];
+  if (!filters.showDead && r.seeders === 0) why.push("0 seeders");
+  if (filters.resolution && r.resolution !== filters.resolution) why.push(`não é ${filters.resolution}`);
+  if (filters.hideCam && r.tags.includes("CAM")) why.push("CAM");
+  for (const tag of filters.tags) if (!r.tags.includes(tag)) why.push(`sem ${tag}`);
+  return why;
+}
+function visible(r) { return hiddenBy(r).length === 0; }
+
+// A ordem é sempre a mesma: em caso de empate, seeders, tamanho e nome.
+function tieBreak(a, b) { return b.seeders - a.seeders || b.size - a.size || a.title.localeCompare(b.title); }
+function sortValue(r) {
+  if (sortKey !== "score") return r[sortKey];
+  return r.rating.score - (r.rating.rejections.length ? 1000 : 0);  // os não recomendados ficam no fim
+}
+function points(n) { return `${n < 0 ? "−" : "+"}${Math.abs(n).toLocaleString("pt-PT")}`; }
+function ratingText(r) {
+  const why = r.rating.rejections;
+  return r.rating.factors.map((f) => `${f.label} ${points(f.points)}`).join("\n")
+    + (why.length ? `\nNão recomendado: ${why.join("; ")}` : "");
 }
 
 // O mesmo torrent vem muitas vezes de vários indexers: junta pelo infohash e fica o que tem mais seeders.
@@ -462,39 +493,53 @@ function merge(incoming) {
 
 function renderResults() {
   const sorted = results.filter(visible).sort((a, b) => {
-    const x = a[sortKey], y = b[sortKey];
-    return (typeof x === "string" ? x.localeCompare(y) : x - y) * sortDir;
+    const x = sortValue(a), y = sortValue(b);
+    return (typeof x === "string" ? x.localeCompare(y) : x - y) * sortDir || tieBreak(a, b);
   });
   $("results").innerHTML = sorted.map((r, i) => {
     const seedClass = r.seeders === 0 ? "none" : r.seeders < 5 ? "low" : "";
     return `<tr>
-      <td class="title">${esc(r.title)}${badges(r)}<small>${esc(r.trackers.join(", "))}${r.category ? " · " + esc(r.category) : ""}</small></td>
+      <td class="title">${esc(r.title)}${badges(r)}<small>${esc(r.trackers.join(", "))}${r.category ? " · " + esc(r.category) : ""}${r.resolution && r.rating.rejections.length ? ` · <span class="reject">${esc(r.rating.rejections.join("; "))}</span>` : ""}</small></td>
       <td class="num">${size(r.size)}</td>
       <td class="num"><span class="seed ${seedClass}">${r.seeders}</span> / ${r.peers}</td>
       <td class="num">${ago(r.published)}</td>
+      <td class="num" title="${esc(ratingText(r))}">${r.rating.rejections.length ? `<span class="reject">✕</span>` : Math.round(r.rating.score)}</td>
       <td class="actions">${tmdbAvailable ? `<button class="small" data-info="${results.indexOf(r)}">Info</button> ` : ""}${addButton(r, "small")}</td>
     </tr>`;
   }).join("");
   renderBest();
+  renderHidden();
   return sorted.length;
+}
+
+const HIDDEN_MAX = 50;
+function renderHidden() {
+  const list = results.filter((r) => !visible(r)).sort(tieBreak);
+  $("hidden-results").hidden = list.length === 0;
+  $("hidden-count").textContent = list.length > HIDDEN_MAX ? `${list.length} (os ${HIDDEN_MAX} com mais seeders)` : String(list.length);
+  $("hidden-rows").innerHTML = list.slice(0, HIDDEN_MAX).map((r) => `<tr>
+      <td class="title">${esc(r.title)}${badges(r)}<small><span class="reject">${esc(hiddenBy(r).join(" · "))}</span> · ${esc(r.trackers.join(", "))}</small></td>
+      <td class="num">${size(r.size)}</td>
+      <td class="num">${r.seeders} / ${r.peers}</td>
+      <td class="actions">${addButton(r, "small")}</td>
+    </tr>`).join("");
 }
 
 function addButton(r, kind) {
   return `<button class="${kind}" data-add="${results.indexOf(r)}"${r.added ? " disabled>Adicionado" : ">Download"}</button>`;
 }
 
-// A "melhor escolha": a nota vem do servidor (release_score, preferências em [search]); só entre os visíveis.
+// A "melhor escolha": a nota vem do servidor (rate_release, preferências em [search]); só entre os visíveis.
 function renderBest() {
-  const r = results.filter((x) => visible(x) && x.score != null).sort((a, b) => b.score - a.score)[0];
+  const r = results.filter((x) => visible(x) && !x.rating.rejections.length)
+    .sort((a, b) => b.rating.score - a.rating.score || tieBreak(a, b))[0];
   $("best").hidden = !r;
   if (!r) return;
-  const why = [];
-  if (r.resolution) why.push(r.resolution === searchPrefs.resolution ? `${r.resolution}, como preferes` : r.resolution);
-  const liked = r.tags.filter((t) => searchPrefs.prefer.includes(t));
-  if (liked.length) why.push(liked.join(", "));
-  why.push(`${r.seeders} seeders`, size(r.size));
+  const factors = r.rating.factors.map((f) =>
+    `<span class="factor${f.points < 0 ? " minus" : ""}">${esc(f.label)} <b>${points(f.points)}</b></span>`).join("");
   $("best").innerHTML = `<div class="row">
-      <div class="name"><span class="label">Melhor escolha</span>${esc(r.title)}${badges(r)}<small>${esc(why.join(" · "))} · ${esc(r.trackers.join(", "))}</small></div>
+      <div class="name"><span class="label">Melhor escolha</span>${esc(r.title)}${badges(r)}<small>${size(r.size)} · nota ${Math.round(r.rating.score)} · ${esc(r.trackers.join(", "))}</small>
+        <div class="factors" aria-label="Porquê esta">${factors}</div></div>
       ${tmdbAvailable ? `<button class="small" data-info="${results.indexOf(r)}">Info</button>` : ""}${addButton(r, "primary")}
     </div>`;
 }
@@ -558,39 +603,60 @@ $("search-form").addEventListener("submit", async (event) => {
   results = []; sortKey = "seeders"; sortDir = -1;
   renderResults();
   $("results-wrap").hidden = true;
+  $("filters").hidden = true;
+  $("sources").innerHTML = "";
   let indexers;
   try {
     indexers = await api("/api/indexers");
   } catch (error) {
     note.className = "note bad"; note.textContent = error.message; return;
   }
-  const waiting = new Set(indexers);
-  const failed = [];
+  // cada fonte: à espera, quantos deu (e em quanto tempo) ou porque falhou; as que falharam repetem-se com um clique
+  const sources = new Map(indexers.map((id) => [id, {state: "waiting"}]));
+  const renderSources = () => {
+    $("sources").innerHTML = [...sources].map(([id, s]) => {
+      if (s.state === "waiting") return `<span class="source" title="As que passam pela Cloudflare demoram 1-3 min">${esc(id)} …</span>`;
+      if (s.state === "ok") return `<span class="source ok" title="${s.seconds} s">${esc(id)} ✓ ${s.count}</span>`;
+      return `<button type="button" class="source bad" data-retry="${esc(id)}" title="${esc(s.error)} · clica para repetir">${esc(id)} ✕ repetir</button>`;
+    }).join("");
+  };
   const update = () => {
     if (run !== searchRun) return;
     const shown = renderResults();
     $("results-wrap").hidden = shown === 0;
     $("filters").hidden = results.length === 0;
     let text = `${shown} resultados`;
-    if (shown < results.length) text += ` (${results.length - shown} escondidos pelos filtros)`;
-    if (waiting.size) text += ` · à espera de: ${[...waiting].join(", ")} (os que passam pela Cloudflare demoram 1-3 min)`;
-    if (failed.length) text += ` · sem resposta de: ${failed.join(", ")}`;
+    const waiting = [...sources.values()].filter((s) => s.state === "waiting").length;
+    if (waiting) text += ` · faltam ${waiting} de ${sources.size} fontes`;
     note.textContent = text;
+    renderSources();
+  };
+  const cat = $("cat").value;
+  const ask = async (indexer) => {
+    const start = Date.now();
+    sources.set(indexer, {state: "waiting"});
+    update();
+    let outcome;
+    try {
+      const data = await api(`/api/search?q=${encodeURIComponent(q)}&cat=${cat}&indexer=${indexer}`);
+      if (run !== searchRun) return;
+      merge(data.results);
+      outcome = data.failures.length
+        ? {state: "failed", error: data.failures.map((f) => f.error).join("; ")}
+        : {state: "ok", count: data.results.length, seconds: Math.round((Date.now() - start) / 1000)};
+    } catch (error) {
+      outcome = {state: "failed", error: error.message};
+    }
+    sources.set(indexer, outcome);
+    update();
+  };
+  $("sources").onclick = (click) => {
+    const retry = click.target.closest("button[data-retry]");
+    if (retry) ask(retry.dataset.retry);
   };
   searchStatus = update;
   update();
-  await Promise.all(indexers.map(async (indexer) => {
-    try {
-      const data = await api(`/api/search?q=${encodeURIComponent(q)}&cat=${$("cat").value}&indexer=${indexer}`);
-      if (run !== searchRun) return;
-      merge(data.results);
-      failed.push(...data.failures.map((f) => f.name));
-    } catch (error) {
-      if (run === searchRun) failed.push(indexer);
-    }
-    waiting.delete(indexer);
-    update();
-  }));
+  await Promise.all(indexers.map(ask));
 });
 
 document.querySelector("#results-wrap thead").addEventListener("click", (event) => {
@@ -612,7 +678,7 @@ async function resultClick(event) {
     await api("/api/add", {link: r.link});
     r.added = true;
     renderResults();
-    toast(`A descarregar: ${r.title}`);
+    toast(`Adicionado, a verificar os ficheiros: ${r.title}`);
     refreshTorrents();
   } catch (error) {
     button.disabled = false;
@@ -621,6 +687,7 @@ async function resultClick(event) {
 }
 $("results").addEventListener("click", resultClick);
 $("best").addEventListener("click", resultClick);
+$("hidden-rows").addEventListener("click", resultClick);
 
 // Cada torrent tem o seu cartão, que se atualiza no sítio: refazer a lista a cada 2 s tirava o hover,
 // o foco e os cliques a meio. Só se refaz o cartão quando muda o que ele mostra (botões).
@@ -1646,7 +1713,7 @@ async function addHit(h, button) {
   try {
     await api("/api/add", {link: h.result.link});
     h.result.added = true;
-    toast(`A descarregar: ${h.result.title}`);
+    toast(`Adicionado, a verificar os ficheiros: ${h.result.title}`);
     refreshTorrents();
   } catch (error) { if (button) button.disabled = false; toast(error.message, true); }
 }

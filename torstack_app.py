@@ -557,6 +557,21 @@ def infohash_of(declared: str, link: str) -> str:
 
 
 @dataclass(frozen=True)
+class Factor:
+    label: str
+    points: float
+
+
+@dataclass(frozen=True)
+class Rating:
+    """A nota de um torrent e de onde vem; com `rejections` não serve para "melhor escolha"."""
+
+    score: float = 0.0
+    factors: tuple[Factor, ...] = ()
+    rejections: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SearchResult:
     title: str
     tracker: str
@@ -570,8 +585,7 @@ class SearchResult:
     infohash: str
     resolution: Resolution
     tags: tuple[ReleaseTag, ...]
-    # a nota da "melhor escolha" (ver release_score); None = não recomendar
-    score: float | None = None
+    rating: Rating = Rating()
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> SearchResult:
@@ -598,24 +612,53 @@ RESOLUTION_ORDER = (Resolution.SD, Resolution.HD, Resolution.FULL_HD, Resolution
 MIN_RELEASE_BYTES = 150 * 1024 * 1024
 
 
-def release_score(result: SearchResult, prefs: SearchConfig) -> float | None:
+# cópias de disco inteiro: não são um vídeo que se abra ou arrume; e 3D não se vê num ecrã normal
+_DISC = _token(r"br-?disk|bdmv|bd(?:25|50|66|100)|complete[ ._-](?:uhd[ ._-])?blu-?ray|dvd-?[59r]")
+_STEREO = _token(r"3d|h-?sbs|h-?ou|half-(?:sbs|ou)")
+# abaixo disto, o maior vídeo não é o que o nome diz (folgado: há episódios curtos em x265)
+MIN_VIDEO = {Resolution.UHD: 300 * 1024**2, Resolution.FULL_HD: 60 * 1024**2, Resolution.HD: 30 * 1024**2}
+
+
+def _rejections(result: SearchResult, prefs: SearchConfig) -> tuple[str, ...]:
+    reasons = []
+    if ReleaseTag.CAM in result.tags:
+        reasons.append("gravado no cinema (CAM)")
+    if _DISC.search(result.title):
+        reasons.append("disco inteiro, não é um vídeo")
+    if _STEREO.search(result.title):
+        reasons.append("3D")
+    if result.seeders < prefs.min_seeders:
+        reasons.append(f"menos de {prefs.min_seeders} seeders")
+    if result.size < (least := max(MIN_RELEASE_BYTES, MIN_VIDEO.get(result.resolution, 0))):
+        reasons.append(f"pequeno demais (menos de {least // 1024**2} MB)")
+    elif result.size > prefs.max_gb * GB:
+        reasons.append(f"maior do que {prefs.max_gb:g} GB")
+    return tuple(reasons)
+
+
+def rate_release(result: SearchResult, prefs: SearchConfig) -> Rating:
     """Quanto vale um torrent para ver já: a resolução pedida, as tags preferidas e muitos seeders.
 
-    None quando não se deve recomendar: CAM, poucos seeders ou tamanho fora do razoável.
+    Com motivos de rejeição não se recomenda, mas os fatores vão na mesma para a página explicar.
     """
-    if ReleaseTag.CAM in result.tags or result.seeders < prefs.min_seeders:
-        return None
-    if not MIN_RELEASE_BYTES <= result.size <= prefs.max_gb * GB:
-        return None
-    score = 5.0
+    resolution = Factor("resolução desconhecida", 5.0)
     if result.resolution in RESOLUTION_ORDER and prefs.resolution in RESOLUTION_ORDER:
         steps = RESOLUTION_ORDER.index(result.resolution) - RESOLUTION_ORDER.index(prefs.resolution)
         # abaixo perde-se qualidade; acima ficam ficheiros enormes para o mesmo filme
-        score = 40.0 - (18.0 * -steps if steps < 0 else 25.0 * steps)
-    score += sum(15.0 for tag in prefs.prefer if tag in result.tags)
-    score -= sum(25.0 for tag in prefs.avoid if tag in result.tags)
-    score += min(30.0, 10.0 * math.log10(result.seeders + 1))
-    return round(score, 2)
+        points = 40.0 - (18.0 * -steps if steps < 0 else 25.0 * steps)
+        where = "a pedida" if steps == 0 else "abaixo da pedida" if steps < 0 else "acima da pedida"
+        resolution = Factor(f"{result.resolution.value}, {where}", points)
+    factors = [resolution]
+    factors += [Factor(tag.value, 15.0) for tag in prefs.prefer if tag in result.tags]
+    factors += [Factor(tag.value, -25.0) for tag in prefs.avoid if tag in result.tags]
+    factors.append(
+        Factor(f"{result.seeders} seeders", round(min(30.0, 10.0 * math.log10(result.seeders + 1)), 1))
+    )
+    return Rating(
+        score=round(sum(factor.points for factor in factors), 1),
+        factors=tuple(factors),
+        rejections=_rejections(result, prefs),
+    )
 
 
 @dataclass(frozen=True)
@@ -662,7 +705,7 @@ def search(config: Config, query: str, category: Category, indexer: str) -> Sear
     raw_results = data.get("Results", [])
     results = [SearchResult.from_json(item) for item in raw_results if isinstance(item, dict)]
     results = [
-        replace(result, score=release_score(result, config.search)) for result in results if result.link
+        replace(result, rating=rate_release(result, config.search)) for result in results if result.link
     ]
     results.sort(key=lambda result: result.seeders, reverse=True)
     failures = [
@@ -1784,10 +1827,6 @@ def without_group(file_name: str, torrent_name: str) -> str:
     return file_name if not rest or rest.startswith(".") else str(path.with_name(rest))
 
 
-# abaixo disto, o maior vídeo não é o que o nome diz (folgado: há episódios curtos em x265)
-MIN_VIDEO = {Resolution.UHD: 300 * 1024**2, Resolution.FULL_HD: 60 * 1024**2, Resolution.HD: 30 * 1024**2}
-
-
 def check_files(torrent_name: str, files: list[TorrentFile]) -> Verdict:
     guess = guess_video(torrent_name)
     resolution = resolution_of(torrent_name)
@@ -2436,11 +2475,6 @@ class App:
             "services": services,
             "subtitles": self.config.subtitles.any_provider,
             "tmdb": self.tmdb.configured,
-            "search": {
-                "resolution": self.config.search.resolution.value,
-                "prefer": [tag.value for tag in self.config.search.prefer],
-                "avoid": [tag.value for tag in self.config.search.avoid],
-            },
         }
 
     def info(self, name: str, kind: MediaKind | None) -> MediaInfo | None:
@@ -3432,6 +3466,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.OK, image, content_type, "private, max-age=604800")
             case _:
                 raise AppError(HTTPStatus.NOT_FOUND, "não existe")
+
+    def handle(self) -> None:
+        # a página fechou-se a meio de um pedido: não é um erro
+        with contextlib.suppress(ConnectionError):
+            super().handle()
 
     def do_GET(self) -> None:
         self._handle()

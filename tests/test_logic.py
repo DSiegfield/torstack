@@ -922,11 +922,31 @@ class BestPick(unittest.TestCase):
             _result(Resolution.FULL_HD, size=40 * GB),
         ]:
             with self.subTest(result=result):
-                self.assertIsNone(app.release_score(result, self.prefs))
+                self.assertEqual(len(app.rate_release(result, self.prefs).rejections), 1)
+
+    def test_rejects_discs_and_3d(self) -> None:
+        good = _result(Resolution.FULL_HD)
+        for title, rejected in (
+            ("Filme.2025.COMPLETE.UHD.BLURAY-GRP", True),
+            ("Filme.2025.1080p.3D.H-SBS.x264", True),
+            ("Filme.2025.1080p.BluRay.x264", False),
+            ("Serie.S01.COMPLETE.1080p.WEB", False),
+        ):
+            with self.subTest(title=title):
+                rating = app.rate_release(replace(good, title=title), self.prefs)
+                self.assertEqual(bool(rating.rejections), rejected)
+
+    def test_the_factors_add_up_to_the_score(self) -> None:
+        rating = app.rate_release(
+            _result(Resolution.UHD, tags=(ReleaseTag.X265, ReleaseTag.DOLBY_VISION)), self.prefs
+        )
+        self.assertEqual([f.points for f in rating.factors[:3]], [15.0, 15.0, -25.0])
+        self.assertIn("acima da pedida", rating.factors[0].label)
+        self.assertAlmostEqual(rating.score, sum(f.points for f in rating.factors))
 
     def test_prefers_the_asked_resolution_and_tags(self) -> None:
         def score(result: SearchResult) -> float:
-            return app.release_score(result, self.prefs) or 0.0
+            return app.rate_release(result, self.prefs).score
 
         full_hd = _result(Resolution.FULL_HD)
         self.assertGreater(score(full_hd), score(_result(Resolution.HD)))
