@@ -1,4 +1,4 @@
-"""Testes da triagem dos torrents, dos ficheiros disfarçados e do antivírus."""
+"""Testes: a triagem."""
 
 from __future__ import annotations
 
@@ -8,11 +8,23 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import torstack_app as app
-import torstack_safety as safety
-from torstack_app import AppError, SafetyChoice, Torrent, TorrentAction, TorrentFile
-from torstack_platform import Platform
-from torstack_safety import SafetyLevel, ScanResult, ScanState, Verdict
+from torstack.config import LibraryConfig, QbitConfig
+from torstack.downloads import inspector, safety
+from torstack.downloads.inspector import Inspector
+from torstack.downloads.organiser import Organiser
+from torstack.downloads.qbittorrent import (
+    TAG_BLOCKED,
+    TAG_CHECKING,
+    Qbit,
+    Torrent,
+    TorrentAction,
+    TorrentFile,
+)
+from torstack.downloads.safety import SafetyLevel, ScanResult, ScanState, Verdict, check_files
+from torstack.downloads.service import DownloadService, SafetyChoice
+from torstack.net import AppError
+from torstack.platform import Platform
+from torstack.subtitles.auto import AutoSubtitles
 
 MB = 1024**2
 
@@ -23,7 +35,7 @@ def _files(*items: tuple[str, int]) -> list[TorrentFile]:
 
 class Triage(unittest.TestCase):
     def _check(self, name: str, *items: tuple[str, int]) -> Verdict:
-        return app.check_files(name, _files(*items))
+        return check_files(name, _files(*items))
 
     def test_normal_movie_is_green(self) -> None:
         verdict = self._check(
@@ -119,57 +131,58 @@ class Content(unittest.TestCase):
 
 class Flow(unittest.TestCase):
     def setUp(self) -> None:
-        config = app.Config(
-            qbit=app.QbitConfig(), subtitles=app.SubtitlesConfig(), library=app.LibraryConfig(notify=False)
+        self.qbit = mock.create_autospec(Qbit, instance=True)
+        self.inspector = Inspector(self.qbit, antivirus=True, notify=False)
+        self.organiser = mock.create_autospec(Organiser, instance=True)
+        auto = mock.create_autospec(AutoSubtitles, instance=True)
+        self.downloads = DownloadService(
+            self.qbit, LibraryConfig(notify=False), self.inspector, self.organiser, auto
         )
-        self.app = app.App(config)
-        self.qbit = mock.create_autospec(app.Qbit, instance=True)
-        self.app.qbit = self.qbit
         self.torrent = Torrent.from_json(
-            {"hash": "h", "name": "Filme.2025.1080p", "state": "stoppedDL", "tags": app.TAG_CHECKING}
+            {"hash": "h", "name": "Filme.2025.1080p", "state": "stoppedDL", "tags": TAG_CHECKING}
         )
         self.qbit.torrent.return_value = self.torrent
 
     def _blocked(self, progress: float = 0.0) -> None:
         self.qbit.torrent.return_value = Torrent.from_json(
-            {"hash": "h", "name": "Filme.2025.1080p", "progress": progress, "tags": f"x, {app.TAG_BLOCKED}"}
+            {"hash": "h", "name": "Filme.2025.1080p", "progress": progress, "tags": f"x, {TAG_BLOCKED}"}
         )
 
     def test_uses_the_name_that_came_with_the_metadata(self) -> None:
         self.qbit.files.return_value = _files(("Filme.zip", 900 * MB))
-        self.app.review(Torrent.from_json({"hash": "h", "name": "003b4184", "state": "metaDL"}))
+        self.inspector.review(Torrent.from_json({"hash": "h", "name": "003b4184", "state": "metaDL"}))
         self.qbit.act.assert_called_once_with("h", TorrentAction.STOP)
 
     def test_waits_for_metadata(self) -> None:
         self.qbit.files.return_value = []
-        self.app.review(self.torrent)
+        self.inspector.review(self.torrent)
         self.qbit.act.assert_called_once_with("h", TorrentAction.START)
         self.qbit.remove_tag.assert_not_called()
 
     def test_green_starts(self) -> None:
         self.qbit.files.return_value = _files(("f.mkv", 900 * MB))
-        self.app.review(self.torrent)
+        self.inspector.review(self.torrent)
         self.qbit.act.assert_called_once_with("h", TorrentAction.START)
-        self.qbit.remove_tag.assert_called_once_with("h", app.TAG_CHECKING)
+        self.qbit.remove_tag.assert_called_once_with("h", TAG_CHECKING)
 
     def test_red_never_starts_and_skip(self) -> None:
         self.qbit.files.return_value = _files(("f.mkv", 900 * MB), ("CD.lnk", 10))
-        self.app.review(self.torrent)
+        self.inspector.review(self.torrent)
         self.qbit.act.assert_called_once_with("h", TorrentAction.STOP)
-        self.qbit.add_tag.assert_called_once_with("h", app.TAG_BLOCKED)
+        self.qbit.add_tag.assert_called_once_with("h", TAG_BLOCKED)
         self._blocked()
-        self.app.verdicts.clear()  # como depois de reiniciar a app
-        self.app.resolve_block("h", SafetyChoice.SKIP)
+        self.inspector.verdicts.clear()  # como depois de reiniciar a app
+        self.downloads.resolve_block("h", SafetyChoice.SKIP)
         self.qbit.want_files.assert_called_once_with("h", (1,), wanted=False)
         self.qbit.act.assert_called_with("h", TorrentAction.START)
 
     def test_choices_only_for_blocked(self) -> None:
         self.qbit.torrent.return_value = self.torrent
         with self.assertRaises(AppError):
-            self.app.resolve_block("h", SafetyChoice.DISCARD)
+            self.downloads.resolve_block("h", SafetyChoice.DISCARD)
         self.qbit.act.assert_not_called()
         self._blocked()
-        self.app.resolve_block("h", SafetyChoice.DISCARD)
+        self.downloads.resolve_block("h", SafetyChoice.DISCARD)
         self.qbit.act.assert_called_once_with("h", TorrentAction.DELETE, delete_files=True)
 
     def test_content_blocks_before_organising(self) -> None:
@@ -180,21 +193,18 @@ class Flow(unittest.TestCase):
                 {"hash": "h", "name": "Filme.2025.1080p", "save_path": folder, "progress": 1}
             )
             threat = ScanResult(ScanState.THREAT, "Trojan:X")
-            with (
-                mock.patch.object(app, "scan", return_value=threat),
-                mock.patch.object(self.app, "organise") as organise,
-            ):
-                self.app.finished(torrent)
-            organise.assert_not_called()
-            self.qbit.add_tag.assert_called_once_with("h", app.TAG_BLOCKED)
+            with mock.patch.object(inspector, "scan", return_value=threat):
+                self.downloads.finished(torrent)
+            self.organiser.organise.assert_not_called()
+            self.qbit.add_tag.assert_called_once_with("h", TAG_BLOCKED)
             # um antivírus que falha não prende o download
-            with mock.patch.object(app, "scan", return_value=ScanResult(ScanState.FAILED, "não há")):
-                self.assertIs(self.app.check_content(torrent).level, SafetyLevel.GREEN)
+            with mock.patch.object(inspector, "scan", return_value=ScanResult(ScanState.FAILED, "não há")):
+                self.assertIs(self.inspector.check_content(torrent).level, SafetyLevel.GREEN)
             (Path(folder) / "f.mkv").unlink()
-            self.assertIs(self.app.check_content(torrent).level, SafetyLevel.RED)
+            self.assertIs(self.inspector.check_content(torrent).level, SafetyLevel.RED)
 
     def test_excluded_names_keep_the_users(self) -> None:
-        qbit = app.Qbit(app.QbitConfig())
+        qbit = Qbit(QbitConfig())
         reply = b'{"excluded_file_names_enabled": true, "excluded_file_names": "*.url\\n*.exe"}'
         with (
             mock.patch.object(qbit, "_call", return_value=reply),
@@ -205,27 +215,3 @@ class Flow(unittest.TestCase):
             save.reset_mock()
             qbit.exclude_names(("*.exe",))
             save.assert_not_called()
-
-
-class GroupPrefix(unittest.TestCase):
-    def test_without_group(self) -> None:
-        torrent = "Sintel.2010.1080p.WEB.H264-CLASSiCALHD"
-        self.assertEqual(
-            app.without_group("S/classicalhd-sintel.2010.1080p.mkv", torrent), "S/sintel.2010.1080p.mkv"
-        )
-        for name in ("Spider-Man.2002.mkv", "sintel.mkv", "classicalhd-.mkv"):
-            self.assertEqual(app.without_group(name, torrent), name)
-        # o "-" faz parte do título, não é um grupo
-        self.assertEqual(app.without_group("Spider-Man.2002.mkv", "Spider-Man 2002"), "Spider-Man.2002.mkv")
-
-    def test_placement_title(self) -> None:
-        placement = app.plan_placement(
-            "Sintel.2010.1080p.WEB.H264-CLASSiCALHD",
-            _files(("classicalhd-sintel.2010.1080p.web.h264.mkv", 900 * MB)),
-            app.LibraryConfig(),
-        )
-        self.assertEqual(placement.title, "Sintel (2010)")
-
-
-if __name__ == "__main__":
-    unittest.main()

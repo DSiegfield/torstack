@@ -6,6 +6,7 @@ Servem o tests/browser.py: a app inteira, num browser, sem tocar na stack verdad
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 import threading
@@ -132,6 +133,7 @@ class FakeStack:
     slow_seconds: float = 2.5
 
     def __post_init__(self) -> None:
+        self.started = time.time()
         downloads = str(self.root / "Downloads")
         now = int(time.time())
 
@@ -344,6 +346,8 @@ api_key = 'k'
         path = self.root.joinpath(*parts)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"\x1a\x45\xdf\xa3" + bytes(200 * KB))
+        # a mesma data em todos: senão "Mais recentes" depende da velocidade do disco
+        os.utime(path, (self.started, self.started))
         return path
 
     def _write_library(self, home: Path) -> None:

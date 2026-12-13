@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
-from torstack_platform import Platform, program, run
+from torstack.downloads.qbittorrent import TorrentFile
+from torstack.names import JUNK, MIN_VIDEO, VIDEO_EXTENSIONS, Resolution, guess_video, is_video, resolution_of
+from torstack.platform import Platform, program, run
 
 MB = 1024**2
 
@@ -196,3 +198,16 @@ def scan(path: Path) -> ScanResult:
         names = (_DEFENDER_NAME if windows else _CLAM_NAME).findall(output)
         return ScanResult(ScanState.THREAT, ", ".join(dict.fromkeys(names)) or "ameaça sem nome")
     return ScanResult(ScanState.FAILED, f"o antivírus não conseguiu analisar (código {done.returncode})")
+
+
+def check_files(torrent_name: str, files: list[TorrentFile]) -> Verdict:
+    guess = guess_video(torrent_name)
+    resolution = resolution_of(torrent_name)
+    claims = (
+        resolution is not Resolution.UNKNOWN
+        or guess.is_series
+        or guess.year is not None
+        or JUNK.search(torrent_name) is not None
+        or any(is_video(item.name) for item in files)
+    )
+    return triage(files, claims_video=claims, videos=VIDEO_EXTENSIONS, min_video=MIN_VIDEO.get(resolution, 0))

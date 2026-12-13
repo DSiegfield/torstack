@@ -1,4 +1,4 @@
-"""Testes do que muda no Windows: caminhos do container, links do Jackett e a camada de plataforma."""
+"""Testes: o que muda no Windows."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import torstack_app as app
-import torstack_platform as platform_layer
-from torstack_app import PathMap, Torrent, jackett_link_for_qbit
-from torstack_platform import Platform
+from torstack import config
+from torstack import platform as platform_layer
+from torstack.config import Config, PathMap, QbitConfig
+from torstack.downloads.qbittorrent import TAG_CHECKING, Qbit, Torrent, jackett_link_for_qbit
+from torstack.platform import Platform
+from torstack.search.jackett import indexer_names, jackett_api_key
 
 HOST = Path(tempfile.gettempdir()) / "Torstack"
 
@@ -49,7 +51,7 @@ class Paths(unittest.TestCase):
         self.assertEqual(empty.to_container(Path("/home/x/Videos")), str(Path("/home/x/Videos")))
 
     def test_qbit_reports_host_paths(self) -> None:
-        qbit = app.Qbit(app.QbitConfig(paths=self.paths))
+        qbit = Qbit(QbitConfig(paths=self.paths))
         torrent = Torrent.from_json(
             {"hash": "h", "save_path": "/data/Downloads", "content_path": "/data/Downloads/Filme.mkv"}
         )
@@ -82,13 +84,13 @@ class JackettLinks(unittest.TestCase):
         self.assertEqual(jackett_link_for_qbit(link, ""), link)
 
     def test_qbit_add_rewrites(self) -> None:
-        qbit = app.Qbit(app.QbitConfig(jackett_url="http://jackett:9117"))
+        qbit = Qbit(QbitConfig(jackett_url="http://jackett:9117"))
         with mock.patch.object(qbit, "_call", return_value=b"Ok.") as call:
             qbit.add("http://127.0.0.1:9117/dl/a")
         path, form = call.call_args.args
         self.assertEqual((path, form["urls"]), ("torrents/add", "http://jackett:9117/dl/a"))
         # nada arranca antes da triagem
-        self.assertEqual((form["stopped"], form["tags"]), ("true", app.TAG_CHECKING))
+        self.assertEqual((form["stopped"], form["tags"]), ("true", TAG_CHECKING))
 
 
 class ConfigFile(unittest.TestCase):
@@ -106,18 +108,18 @@ class ConfigFile(unittest.TestCase):
                 f"config_dir = '{jackett}'\n",
                 encoding="utf-8",
             )
-            with mock.patch.object(app, "CONFIG_PATH", path):
-                config = app.Config.load()
-        self.assertEqual(config.qbit.jackett_url, "http://jackett:9117")
-        self.assertEqual(config.qbit.paths, PathMap(container="/data", host=str(HOST)))
-        self.assertEqual(config.jackett_dir, jackett)
+            with mock.patch.object(config, "CONFIG_PATH", path):
+                loaded = Config.load()
+        self.assertEqual(loaded.qbit.jackett_url, "http://jackett:9117")
+        self.assertEqual(loaded.qbit.paths, PathMap(container="/data", host=str(HOST)))
+        self.assertEqual(loaded.jackett_dir, jackett)
 
     def test_defaults_are_the_linux_ones(self) -> None:
-        with mock.patch.object(app, "CONFIG_PATH", Path(tempfile.gettempdir()) / "nao-existe.toml"):
-            config = app.Config.load()
-        self.assertFalse(config.qbit.paths.active)
-        self.assertEqual(config.qbit.jackett_url, "")
-        self.assertEqual(config.jackett_dir, Path.home() / ".config/Jackett")
+        with mock.patch.object(config, "CONFIG_PATH", Path(tempfile.gettempdir()) / "nao-existe.toml"):
+            loaded = Config.load()
+        self.assertFalse(loaded.qbit.paths.active)
+        self.assertEqual(loaded.qbit.jackett_url, "")
+        self.assertEqual(loaded.jackett_dir, Path.home() / ".config/Jackett")
 
     def test_jackett_folder(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -126,8 +128,8 @@ class ConfigFile(unittest.TestCase):
             (root / "Indexers" / "yts.json").write_text("[]", encoding="utf-8")
             (root / "Indexers" / "1337x.json").write_text("[]", encoding="utf-8")
             (root / "ServerConfig.json").write_text('{"APIKey": "abc"}', encoding="utf-8")
-            self.assertEqual(app.indexers(root), ["1337x", "yts"])
-            self.assertEqual(app.jackett_api_key(root), "abc")
+            self.assertEqual(indexer_names(root), ["1337x", "yts"])
+            self.assertEqual(jackett_api_key(root), "abc")
 
 
 class PlatformLayer(unittest.TestCase):
@@ -191,7 +193,3 @@ class PlatformLayer(unittest.TestCase):
         self.assertNotIn(body, " ".join(argv))
         self.assertEqual(run.call_args.kwargs["env"]["TORSTACK_BODY"], body)
         self.assertEqual(run.call_args.kwargs["env"]["TORSTACK_TITLE"], title)
-
-
-if __name__ == "__main__":
-    unittest.main()

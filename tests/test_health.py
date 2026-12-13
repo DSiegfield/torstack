@@ -1,4 +1,4 @@
-"""Testes da saúde dos serviços: pausas das fontes, disco e estado do qBittorrent."""
+"""Testes: a saúde dos serviços."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-import torstack_app as app
-from torstack_app import App, AppError, Category, Config, IndexerFailure, SearchReply, SeriesReply
-from torstack_health import (
+from torstack import status
+from torstack.config import Config, QbitConfig
+from torstack.downloads.qbittorrent import Qbit, Torrent
+from torstack.health import (
     DAY,
-    GB,
     HOUR,
     KEEP,
     MINUTE,
@@ -34,6 +34,13 @@ from torstack_health import (
     measure_disk,
     qbit_pill,
 )
+from torstack.names import GB
+from torstack.net import AppError
+from torstack.search import service as search_service
+from torstack.search.models import Category, IndexerFailure, SearchReply
+from torstack.search.seasons import SeriesReply
+from torstack.search.service import SearchService
+from torstack.status import StatusService
 
 NOW = 1_800_000_000.0
 
@@ -126,7 +133,7 @@ class Pills(unittest.TestCase):
     def test_folder_that_does_not_exist_yet(self) -> None:
         with (
             tempfile.TemporaryDirectory() as folder,
-            mock.patch("torstack_health.shutil.disk_usage", return_value=mock.Mock(free=10 * GB)),
+            mock.patch("torstack.health.shutil.disk_usage", return_value=mock.Mock(free=10 * GB)),
         ):
             target = Path(folder) / "por" / "criar"
             pill = measure_disk(target, [Download(target, 11 * GB)])
@@ -166,19 +173,17 @@ class Blame(unittest.TestCase):
         root = Path(folder.name)
         (root / "Indexers").mkdir()
         (root / "Indexers" / "eztv.json").write_text("[]", encoding="utf-8")
-        patcher = mock.patch.object(app, "HEALTH_LOG", root / "health.db")
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.app = App(replace(Config.load(), jackett_dir=root))
+        self.history = root / "health.db"
+        self.service = SearchService(replace(Config.load(), jackett_dir=root), HealthLog(self.history))
 
     def tries(self, failure: IndexerFailure | None, *, up: bool = True) -> int:
         reply = SearchReply(results=[], failures=[failure] if failure else [])
         with (
-            mock.patch.object(app, "search", return_value=reply),
-            mock.patch.object(app, "answers", return_value=up),
+            mock.patch.object(search_service, "search_indexer", return_value=reply),
+            mock.patch.object(search_service, "answers", return_value=up),
         ):
-            self.app.search("sintel", Category.ALL, "eztv")
-        return self.app.indexers()[0].tries
+            self.service.search("sintel", Category.ALL, "eztv")
+        return self.service.indexers()[0].tries
 
     def test_indexer_failure_counts(self) -> None:
         self.assertEqual(self.tries(IndexerFailure("EZTV", "timeout")), 1)
@@ -194,31 +199,31 @@ class Blame(unittest.TestCase):
 
     def test_series_with_one_good_query_is_a_success(self) -> None:
         reply = SeriesReply(hits=[], failures=[IndexerFailure("EZTV", "timeout")], answered=True)
-        with mock.patch.object(app, "search_series", return_value=reply):
-            self.app.search_series("Severance", 1, None, "eztv")
-        self.assertEqual(self.app.indexers()[0].successes, 1)
+        with mock.patch.object(search_service, "search_season", return_value=reply):
+            self.service.search_season("Severance", 1, None, "eztv")
+        self.assertEqual(self.service.indexers()[0].successes, 1)
 
     def test_broken_history_does_not_stop_the_search(self) -> None:
-        app.HEALTH_LOG.write_text("isto não é uma base de dados, " * 50, encoding="utf-8")
+        self.history.write_text("isto não é uma base de dados, " * 50, encoding="utf-8")
         with mock.patch("builtins.print"):
             self.assertEqual(self.tries(None), 0)
 
 
 class Status(unittest.TestCase):
     def pills(self, transfer: Transfer | AppError) -> list[Pill]:
-        instance = App(Config.load())
+        service = StatusService(Config.load(), Qbit(QbitConfig()))
         torrents = [
-            app.Torrent.from_json({"state": "downloading", "amount_left": 30 * GB, "save_path": "."}),
-            app.Torrent.from_json({"state": "stoppedDL", "amount_left": 500 * GB, "save_path": "."}),
+            Torrent.from_json({"state": "downloading", "amount_left": 30 * GB, "save_path": "."}),
+            Torrent.from_json({"state": "stoppedDL", "amount_left": 500 * GB, "save_path": "."}),
         ]
         with (
-            mock.patch.object(app, "answers", return_value=True),
-            mock.patch.object(instance.qbit, "transfer", side_effect=[transfer]),
-            mock.patch.object(instance.qbit, "torrents", return_value=torrents),
-            mock.patch.object(instance.qbit, "default_save_path", return_value=Path(".")),
-            mock.patch("torstack_health.shutil.disk_usage", return_value=mock.Mock(free=100 * GB)),
+            mock.patch.object(status, "answers", return_value=True),
+            mock.patch.object(service.qbit, "transfer", side_effect=[transfer]),
+            mock.patch.object(service.qbit, "torrents", return_value=torrents),
+            mock.patch.object(service.qbit, "default_save_path", return_value=Path(".")),
+            mock.patch("torstack.health.shutil.disk_usage", return_value=mock.Mock(free=100 * GB)),
         ):
-            return instance._qbit_pills()
+            return service.qbit_pills()
 
     def test_stopped_torrents_take_no_space(self) -> None:
         qbit, disk = self.pills(Transfer(Connection.CONNECTED, 300))
@@ -228,7 +233,3 @@ class Status(unittest.TestCase):
     def test_wrong_password_is_explained(self) -> None:
         (pill,) = self.pills(AppError(HTTPStatus.BAD_GATEWAY, "password errada"))
         self.assertEqual((pill.light, pill.detail), (Light.DOWN, "password errada"))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -3,7 +3,12 @@ name = "torstack-app"
 version = "0.1.0"
 description = "Pesquisa no Jackett, downloads no qBittorrent e legendas do OpenSubtitles"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "datastar-py==1.0.3",
+    "fastapi==0.168.0",
+    "jinja2==3.1.6",
+    "uvicorn==0.56.0",
+]
 
 [tool.ruff]
 line-length = 110
@@ -13,3 +18,10 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.mypy]
 strict = true
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "mypy>=2.4.1",
+    "ruff>=0.17.7",
+]
