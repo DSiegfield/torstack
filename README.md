@@ -60,3 +60,7 @@ uv run --with playwright python -m tests.browser    # uses the buttons in a head
 ## Use
 
 Torstack hosts and distributes nothing. Use it for content you have the right to download and share.
+
+## License
+
+[MIT](LICENSE)
